@@ -10,9 +10,10 @@ from enum import Enum
 
 from openpyxl.utils.cell import get_column_letter
 
+from statistika.pricing import amount_at_price, read_price
 from statistika.statement import (
     ImportedProducts, Product, ReportPeriod, Sheet, SourcePeriod, StatementError, cell_at, find_source_period,
-    is_missing_number, normalize_unit, parse_number,
+    is_missing_number, normalize_country, normalize_unit, parse_number,
 )
 
 
@@ -89,6 +90,8 @@ class WarehouseLayout:
     price_column: int
     months: tuple[MonthColumn, ...] = ()
     source_period: SourcePeriod | None = None
+    supplier_price_column: int | None = None
+    country_column: int | None = None
 
     @property
     def months_label(self) -> str:
@@ -116,11 +119,16 @@ def detect_warehouse_layout(sheet: Sheet) -> WarehouseLayout | None:
         # Повторяющиеся заголовки месяцев неоднозначны — не предлагать их суммирование.
         if len({month.key for month in months}) != len(months):
             months = []
-        units = [col for col, title in enumerate(texts) if title in {"ед.", "ед", "ед. изм.", "единица измерения"}]
+        def optional_column(*titles: str) -> int | None:
+            matches = [col for col, title in enumerate(texts) if title in titles]
+            return matches[0] if len(matches) == 1 else None
+
         return WarehouseLayout(
             index, texts.index("склад"), texts.index("номенклатура"),
-            units[0] if len(units) == 1 else None, texts.index("расход"), texts.index("конечный остаток"),
+            optional_column("ед.", "ед", "ед. изм.", "единица измерения"), texts.index("расход"), texts.index("конечный остаток"),
             texts.index("розничная цена"), tuple(sorted(months, key=lambda month: month.key)), source_period,
+            supplier_price_column=optional_column("цена последнего поставщика"),
+            country_column=optional_column("страна происхождения"),
         )
     return None
 
@@ -131,23 +139,6 @@ def _number(row: tuple[object, ...], index: int, row_number: int) -> Decimal | N
         return parse_number(value)
     except ValueError as error:
         raise StatementError(f"Строка {row_number}, столбец {get_column_letter(index + 1)}: не число — {value!r}.") from error
-
-
-def _price(value: object) -> Decimal | None:
-    # В отчёте встречается несколько цен в одной ячейке. Не выбираем одну наугад.
-    if isinstance(value, str) and len([part for part in value.splitlines() if part.strip()]) > 1:
-        return None
-    try:
-        number = parse_number(value)
-    except ValueError:
-        return None
-    return number if number is not None and number >= 0 else None
-
-
-def _retail_amount(quantity: Decimal | None, price: Decimal | None) -> Decimal | None:
-    if quantity == 0:
-        return Decimal(0)
-    return quantity * price if quantity is not None and price is not None else None
 
 
 def _selection(layout: WarehouseLayout, source: SalesQuantity, month_range: tuple[int, int] | None) -> tuple[MonthColumn, ...]:
@@ -177,6 +168,14 @@ def import_warehouse_products(
     outflow = get_column_letter(layout.outflow_column + 1)
     stock = get_column_letter(layout.ending_column + 1)
     price = get_column_letter(layout.price_column + 1)
+    supplier_col, country_col = layout.supplier_price_column, layout.country_column
+    fallback_note = ""
+    if supplier_col is not None:
+        supplier = get_column_letter(supplier_col + 1)
+        fallback_note = (
+            f" При нулевом остатке в ведомости и пустой розничной цене ({price}) "
+            f"с введённой вручную надбавкой применяется цена поставщика ({supplier}) × (1 + надбавка / 100)."
+        )
     # Состав отчёта не зависит от периода: строки с данными только за другие месяцы
     # сохраняют место и ручную группу даже при пустых показателях текущего периода.
     metric_columns = (layout.ending_column, layout.outflow_column, *(month.column for month in layout.months))
@@ -196,7 +195,12 @@ def import_warehouse_products(
         if not has_values:
             no_values += 1
             continue
-        ending_qty = _number(row, layout.ending_column, row_number) if use_stock else None
+        # Возможность рассчитать цену определяется снимком из файла, а не видимостью остатков в периоде.
+        raw_retail = cell_at(row, layout.price_column)
+        supplier_price = read_price(cell_at(row, supplier_col)) if supplier_col is not None else None
+        needs_markup = supplier_price is not None and is_missing_number(raw_retail)
+        snapshot_qty = _number(row, layout.ending_column, row_number) if use_stock or needs_markup else None
+        ending_qty = snapshot_qty if use_stock else None
         sold_qty: Decimal | None = None
         if source == SalesQuantity.OUTFLOW:
             sold_qty = _number(row, layout.outflow_column, row_number)
@@ -205,15 +209,18 @@ def import_warehouse_products(
             # Не подменять пустой месячный показатель нулём, в т. ч. при частичных данных.
             if all(amount is not None for amount in amounts):
                 sold_qty = sum((amount for amount in amounts if amount is not None), Decimal(0))
-        retail_price = _price(cell_at(row, layout.price_column)) if sold_qty or ending_qty else None
-        sold_amount = _retail_amount(sold_qty, retail_price)
-        stock_amount = _retail_amount(ending_qty, retail_price)
+        retail_price = read_price(raw_retail) if sold_qty or ending_qty else None
+        sold_amount = amount_at_price(sold_qty, retail_price)
+        stock_amount = amount_at_price(ending_qty, retail_price)
         missing_sale_price += sold_qty is not None and sold_amount is None
         missing_stock_price += ending_qty is not None and stock_amount is None
         products.append(Product(
             name, sold_qty, sold_amount, ending_qty, stock_amount,
             warehouse=_text(cell_at(row, layout.warehouse_column)),
             unit=normalize_unit(cell_at(row, layout.unit_column)) if layout.unit_column is not None else "",
+            origin_country=normalize_country(cell_at(row, country_col)) if country_col is not None else "",
+            supplier_price=supplier_price,
+            can_use_markup=needs_markup and snapshot_qty == 0,
         ))
     if not products:
         raise StatementError("В ведомости ТМЦ нет товарных строк с показателями.")
@@ -240,6 +247,7 @@ def import_warehouse_products(
             f"Количество за период (столбец C) × розничная цена ({price}) из ведомости. "
             "Это расчётная сумма, не фактическая выручка. "
             "При ненулевом количестве без одной числовой цены сумма не рассчитана."
+            + fallback_note
         )
         if missing_sale_price:
             summary.append(f"Без суммы продаж из-за цены: {missing_sale_price} стр.")
@@ -260,4 +268,5 @@ def import_warehouse_products(
         tuple(products), totals, repeats, no_values, " ".join(summary),
         ((3, quantity_note), (4, sales_amount_note), (5, stock_quantity_note), (6, stock_amount_note)),
         ReportPeriod(sales_label, tuple(month.label for month in months), stock_label),
+        has_origin_country=country_col is not None,
     )

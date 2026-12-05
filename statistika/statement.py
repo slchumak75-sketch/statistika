@@ -60,6 +60,9 @@ class Product:
     ending_amount: Decimal | None
     warehouse: str = ""
     unit: str = ""
+    origin_country: str = ""
+    supplier_price: Decimal | None = None
+    can_use_markup: bool = False  # В ТМЦ: нулевой остаток в источнике и пустая ячейка розничной цены.
 
     @property
     def metrics(self) -> tuple[Decimal | None, ...]:
@@ -92,6 +95,7 @@ class ImportedProducts:
     summary: str = ""
     column_notes: tuple[tuple[int, str], ...] = ()  # Номера столбцов результата с 1.
     period: ReportPeriod = ReportPeriod()
+    has_origin_country: bool = False
 
 
 _PERIOD = re.compile(r"^(?:период:?\s*)?с\s+(\d{1,2}\.\d{1,2}\.(?:\d{4}|\d{2}))\s+по\s+(\d{1,2}\.\d{1,2}\.(?:\d{4}|\d{2}))$", re.I)
@@ -120,6 +124,11 @@ def normalize_unit(value: object) -> str:
     if unit in piece:
         return "шт."
     return {"м2": "м²", "пог.м.": "пог. м", "упак": "упак."}.get(unit, unit)
+
+
+def normalize_country(value: object) -> str:
+    # Сохраняем написание из источника; не дополняем страну по названию товара или поставщика.
+    return "" if is_missing_number(value) else _heading(value)
 
 
 def list_sheets(path: Path) -> tuple[str, ...]:
@@ -381,6 +390,7 @@ def import_products(sheet: Sheet, plan: ImportPlan) -> ImportedProducts:
 
     warehouse_col = auxiliary_column(("склад",), ("наименование", "склада"))
     unit_col = auxiliary_column(("ед",), ("ед", "изм"), ("единица", "измерения"), ("единица",))
+    country_col = auxiliary_column(("страна", "происхождения"))
     if len(plan.columns) != len(SOURCE_COLUMNS) or any(
         col is None or not 0 <= col < sheet.width for col in plan.columns
     ):
@@ -433,9 +443,10 @@ def import_products(sheet: Sheet, plan: ImportPlan) -> ImportedProducts:
             name, *values,
             warehouse=_heading(cell_at(row, warehouse_col)) if warehouse_col is not None else "",
             unit=normalize_unit(cell_at(row, unit_col)) if unit_col is not None else default_unit,
+            origin_country=normalize_country(cell_at(row, country_col)) if country_col is not None else "",
         ))
     if not products:
         raise StatementError("Не найдено товарных строк. Проверьте лист, границы заголовка и выбранные столбцы.")
     source_period = find_source_period(sheet.rows[: plan.last_header])
     period = ReportPeriod(sales_label=source_period.label, stock_label=f"{source_period.end:%d.%m.%Y}") if source_period else ReportPeriod()
-    return ImportedProducts(tuple(products), totals, repeated, no_values, period=period)
+    return ImportedProducts(tuple(products), totals, repeated, no_values, period=period, has_origin_country=country_col is not None)

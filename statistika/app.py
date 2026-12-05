@@ -7,6 +7,7 @@ import os
 import tempfile
 import tkinter as tk
 import traceback
+from collections.abc import Iterable
 from decimal import Decimal
 from pathlib import Path
 from tkinter import filedialog, font, messagebox, ttk
@@ -15,9 +16,11 @@ from statistika.catalog import GROUPS, Catalog, CatalogError, load_catalog, loca
 from statistika.dialogs import CatalogDialog, ColumnMappingDialog, SheetDialog
 from statistika.inline_entry import InlineEntry
 from statistika.inline_picker import InlineGroupPicker
+from statistika.pricing import parse_markup_percent
 from statistika.report import (
-    ALL_WAREHOUSES, RESULT_COLUMNS, SUMMARY_COLUMNS, ReportRow,
-    display_number, display_quantity, display_total, export_xlsx, in_warehouse, refresh_groups, summarize_groups, warehouses,
+    ALL_WAREHOUSES, RESULT_COLUMNS, SUMMARY_COLUMNS, ReportRow, SummaryTotals,
+    display_number, display_quantity, display_total, export_xlsx, in_warehouse, refresh_groups,
+    summarize_countries, summarize_groups, warehouses,
 )
 from statistika.statement import ImportedProducts, ReportPeriod, Sheet, StatementError, guess_plan, import_products, list_sheets, read_sheet
 from statistika.volume import parse_container_liters
@@ -40,6 +43,10 @@ _SALES_LABELS = {
     SalesQuantity.UNKNOWN: "Не заполнять",
     SalesQuantity.OUTFLOW: "Расход за весь период",
 }
+
+
+def _markup_text(value: Decimal | None) -> str:
+    return "" if value is None else f"{display_number(value, trim_zeros=True)}%"
 
 
 def _sales_options(layout: WarehouseLayout) -> tuple[SalesQuantity, ...]:
@@ -152,9 +159,11 @@ class MainWindow:
         self.tabs = ttk.Notebook(body)
         self.tabs.grid(row=1, sticky="nsew")
         table = self.detail_tab = ttk.Frame(self.tabs)
-        self.summary_tab = ttk.Frame(self.tabs)
+        self.summary_tab, self.country_tab = ttk.Frame(self.tabs), ttk.Frame(self.tabs)
         self.tabs.add(table, text="Товары")
         self.tabs.add(self.summary_tab, text="Сводка по группам")
+        self.tabs.add(self.country_tab, text="Сводка по странам")
+        self.tabs.hide(self.country_tab)
         self.tabs.bind("<<NotebookTabChanged>>", lambda _event: self.dismiss_cell_controls())
         table.columnconfigure(0, weight=1)
         table.rowconfigure(0, weight=1)
@@ -162,6 +171,8 @@ class MainWindow:
             ("group", RESULT_COLUMNS[0], 195, 150),
             ("name", RESULT_COLUMNS[1], 250, 170),
             ("volume", "Объём тары, л", 108, 108),
+            ("price", "Цена", 82, 70),
+            ("markup", "Надбавка", 89, 80),
             ("sold_qty", _SOLD_QUANTITY_HEADER, 102, 102),
             ("sold_amount", "Продано, руб.", 104, 104),
             ("stock_qty", "Остаток, шт.", 102, 102),
@@ -200,28 +211,29 @@ class MainWindow:
         self.tree.bind("<ButtonRelease-1>", self._click_cell)
         self.tree.bind("<Double-Button-1>", self._open_cell_entry)
         self.empty = ttk.Label(table, text="", style="Empty.TLabel", justify="center")
-        self._draw_summary()
+        self.summary_tree = self._draw_summary(self.summary_tab, "group", "Группа")
+        self.country_tree = self._draw_summary(self.country_tab, "country", "Страна происхождения")
 
-    def _draw_summary(self) -> None:
-        tab = self.summary_tab
+    def _draw_summary(self, tab: ttk.Frame, key: str, title: str) -> ttk.Treeview:
         tab.columnconfigure(0, weight=1)
         tab.rowconfigure(0, weight=1)
-        columns = ("group", "lines", "sold_qty", "sold_amount", "stock_qty", "stock_amount", *_VOLUME_COLUMNS[1:])
-        self.summary_tree = ttk.Treeview(tab, columns=columns, show="headings", selectmode="browse")
-        self.summary_tree.grid(row=0, column=0, sticky="nsew")
-        headers = ("Группа", "Строк", *SUMMARY_COLUMNS[2:], *_VOLUME_TOTAL_HEADERS)
+        columns = (key, "lines", "sold_qty", "sold_amount", "stock_qty", "stock_amount", *_VOLUME_COLUMNS[1:])
+        tree = ttk.Treeview(tab, columns=columns, show="headings", selectmode="browse")
+        tree.grid(row=0, column=0, sticky="nsew")
+        headers = (title, "Строк", *SUMMARY_COLUMNS[2:], *_VOLUME_TOTAL_HEADERS)
         widths = (250, 63, 102, 104, 102, 104, 102, 102)
         heading_font = font.nametofont("TkDefaultFont", root=self.root)
         for index, (column, label, width) in enumerate(zip(columns, headers, widths, strict=True)):
             minwidth = max(min(width, 170), heading_font.measure(label) + 14)
-            self.summary_tree.column(column, width=max(width, minwidth), minwidth=minwidth,
-                                     anchor="w" if not index else "e", stretch=not index)
-            self.summary_tree.heading(column, text=label, anchor="w" if not index else "center")
-        sy = ttk.Scrollbar(tab, orient="vertical", command=self.summary_tree.yview)
-        sx = ttk.Scrollbar(tab, orient="horizontal", command=self.summary_tree.xview)
-        self.summary_tree.configure(yscrollcommand=sy.set, xscrollcommand=sx.set)
+            tree.column(column, width=max(width, minwidth), minwidth=minwidth,
+                        anchor="w" if not index else "e", stretch=not index)
+            tree.heading(column, text=label, anchor="w" if not index else "center")
+        sy = ttk.Scrollbar(tab, orient="vertical", command=tree.yview)
+        sx = ttk.Scrollbar(tab, orient="horizontal", command=tree.xview)
+        tree.configure(yscrollcommand=sy.set, xscrollcommand=sx.set)
         sy.grid(row=0, column=1, sticky="ns")
         sx.grid(row=1, column=0, sticky="ew")
+        return tree
 
     def active_warehouse(self) -> str | None:
         index = self.warehouse_selector.current()
@@ -231,15 +243,25 @@ class MainWindow:
         warehouse = self.active_warehouse()
         return [row for row in self.rows if in_warehouse(row, warehouse)]
 
-    def refresh_summary(self, rows: list[ReportRow]) -> None:
-        tree = self.summary_tree
+    def refresh_summaries(self, rows: list[ReportRow]) -> None:
+        self.fill_summary(self.summary_tree, (
+            (str(group.group), self.catalog.short_label(group.group) or "Без группы", group)
+            for group in (summarize_groups(rows) if self.rows else ())
+        ))
+        countries = summarize_countries(rows) if self.tabs.tab(self.country_tab, "state") != "hidden" else ()
+        self.fill_summary(self.country_tree, (
+            (str(index), country.country or "Не указана", country) for index, country in enumerate(countries)
+        ))
+
+    @staticmethod
+    def fill_summary(tree: ttk.Treeview, rows: Iterable[tuple[str, str, SummaryTotals]]) -> None:
         tree.delete(*tree.get_children())
-        for group in summarize_groups(rows) if self.rows else ():
-            tree.insert("", "end", iid=str(group.group), values=(
-                self.catalog.short_label(group.group) or "Без группы", group.lines,
-                display_total(group.sold_quantity), display_total(group.sold_amount),
-                display_total(group.ending_quantity, trim_zeros=True), display_total(group.ending_amount),
-                display_total(group.sold_volume, trim_zeros=True), display_total(group.ending_volume, trim_zeros=True),
+        for item, label, totals in rows:
+            tree.insert("", "end", iid=item, values=(
+                label, totals.lines,
+                display_total(totals.sold_quantity), display_total(totals.sold_amount),
+                display_total(totals.ending_quantity, trim_zeros=True), display_total(totals.ending_amount),
+                display_total(totals.sold_volume, trim_zeros=True), display_total(totals.ending_volume, trim_zeros=True),
             ))
 
     def edit_catalog(self) -> None:
@@ -329,6 +351,10 @@ class MainWindow:
         self.setup_period()
         self.set_report_metadata(result)
         self.tabs.select(self.detail_tab)
+        if result.has_origin_country:
+            self.tabs.add(self.country_tab)
+        else:
+            self.tabs.hide(self.country_tab)
         self.redraw()
 
     def setup_period(self) -> None:
@@ -465,10 +491,12 @@ class MainWindow:
             if not in_warehouse(row, warehouse) or not self.matches_group_filter(row.group, selected_group):
                 continue
             liters, sold_volume, stock_volume = row.volume_values
+            sold, sold_amount, ending, ending_amount = row.metrics
             self.tree.insert("", "end", iid=str(index), values=(
                 self.catalog.short_label(row.group), row.product.name, display_number(liters, trim_zeros=True),
-                display_quantity(row.product.sold_quantity, row.product.unit), display_number(row.product.sold_amount),
-                display_quantity(row.product.ending_quantity, row.product.unit, trim_zeros=True), display_number(row.product.ending_amount),
+                display_number(row.product.supplier_price), _markup_text(row.manual_markup),
+                display_quantity(sold, row.product.unit), display_number(sold_amount),
+                display_quantity(ending, row.product.unit, trim_zeros=True), display_number(ending_amount),
                 display_number(sold_volume, trim_zeros=True), display_number(stock_volume, trim_zeros=True),
             ), tags=("odd",) if visible % 2 else ())
             visible += 1
@@ -480,7 +508,7 @@ class MainWindow:
                 self.tree.focus(selection[0])
         selected_rows = self.warehouse_rows()
         self.refresh_counters(selected_rows)
-        self.refresh_summary(selected_rows)
+        self.refresh_summaries(selected_rows)
 
     def refresh_counters(self, rows: list[ReportRow]) -> None:
         unassigned = sum(row.group is None for row in rows)
@@ -501,16 +529,21 @@ class MainWindow:
         if self.tree.identify_region(event.x, event.y) != "cell":
             return None
         item = self.tree.identify_row(event.y)
-        column = self.tree.identify_column(event.x)
-        if not item or column not in ("#2", "#3"):
+        display_column = self.tree.identify_column(event.x)
+        if not item or not display_column:
+            return None
+        column = self.tree.column(display_column, "id")
+        if column not in ("name", "volume", "markup"):
             return None
         self.picker.dismiss()
         row = self.rows[int(item)]
         self.tree.selection_set(item)
-        if column == "#2":
-            self.cell_entry.open(item, "name", row.product.name)
+        if column == "name":
+            self.cell_entry.open(item, column, row.product.name)
+        elif column == "volume":
+            self.cell_entry.open(item, column, self.tree.set(item, column), self.apply_volume)
         else:
-            self.cell_entry.open(item, "volume", self.tree.set(item, "volume"), self.apply_volume)
+            self.cell_entry.open(item, column, self.tree.set(item, column), self.apply_markup)
         return "break"
 
     def update_volume_cells(self, item: str) -> None:
@@ -525,7 +558,22 @@ class MainWindow:
             return False
         self.rows[int(item)].manual_volume = liters
         self.update_volume_cells(item)
-        self.refresh_summary(self.warehouse_rows())
+        self.refresh_summaries(self.warehouse_rows())
+        return True
+
+    def apply_markup(self, item: str, text: str) -> bool:
+        try:
+            percent = parse_markup_percent(text)
+        except ValueError as error:
+            messagebox.showwarning("Надбавка", str(error), parent=self.root)
+            return False
+        row = self.rows[int(item)]
+        row.manual_markup = percent
+        _, sold_amount, _, ending_amount = row.metrics
+        self.tree.set(item, "markup", _markup_text(percent))
+        self.tree.set(item, "sold_amount", display_number(sold_amount))
+        self.tree.set(item, "stock_amount", display_number(ending_amount))
+        self.refresh_summaries(self.warehouse_rows())
         return True
 
     def _click_cell(self, event) -> None:
@@ -562,7 +610,7 @@ class MainWindow:
             self.update_volume_cells(item)
         selected_rows = self.warehouse_rows()
         self.refresh_counters(selected_rows)
-        self.refresh_summary(selected_rows)
+        self.refresh_summaries(selected_rows)
 
     def save_report(self) -> None:
         self.dismiss_cell_controls()
@@ -601,6 +649,16 @@ class MainWindow:
     def close(self) -> None:
         if self.can_discard():
             self.root.destroy()
+
+
+def _double_click_cell(app: MainWindow, item: str, column: str, now: int) -> None:
+    tree, entry = app.tree, app.cell_entry
+    x, y, width, height = tree.bbox(item, column)
+    for time in (now, now + 80):
+        tree.event_generate("<ButtonPress-1>", x=x + width // 2, y=y + height // 2, time=time)
+        tree.event_generate("<ButtonRelease-1>", x=x + width // 2, y=y + height // 2, time=time + 20)
+        app.root.update()
+    assert entry.item == item and entry.winfo_ismapped(), f"Не открылась ячейка {item}/{column}: {entry.item!r}"
 
 
 def _check_volume_cells(app: MainWindow, base: Path) -> Path:
@@ -647,18 +705,9 @@ def _check_volume_cells(app: MainWindow, base: Path) -> Path:
     root.update()
     timestamps = count(1000, 1000)
 
-    def double_click(column: str, item: str = "0") -> None:
-        x, y, width, height = tree.bbox(item, column)
-        now = next(timestamps)
-        for time in (now, now + 80):
-            tree.event_generate("<ButtonPress-1>", x=x + width // 2, y=y + height // 2, time=time)
-            tree.event_generate("<ButtonRelease-1>", x=x + width // 2, y=y + height // 2, time=time + 20)
-            root.update()
-        assert entry.item == item and entry.winfo_ismapped(), f"Не открылась ячейка {item}/{column}: {entry.item!r}"
-
     tree.focus_force()
     root.update()
-    double_click("name")
+    _double_click_cell(app, "0", "name", next(timestamps))
     assert entry.instate(["readonly"]) and entry.get() == name
     fragment = "Портер 8/20"
     start = name.index(fragment)
@@ -669,7 +718,7 @@ def _check_volume_cells(app: MainWindow, base: Path) -> Path:
     assert entry.get() == tree.set("0", "name") == name
 
     def enter_volume(text: str, key: str, item: str = "0") -> None:
-        double_click("volume", item)
+        _double_click_cell(app, item, "volume", next(timestamps))
         assert not entry.instate(["readonly"])
         entry.delete(0, "end")
         entry.insert(0, text)
@@ -711,6 +760,80 @@ def _check_volume_cells(app: MainWindow, base: Path) -> Path:
     assert app.active_warehouse() == "Мир" and app.group_filter.get() == "45"
     assert tree.get_children() == ("0",) and app.rows[0].manual_volume == Decimal("0.75")
     assert volumes() == ("0,75", "1,5", "") and group_volumes("45") == ("1,5", "")
+    return source
+
+
+def _check_price_and_country(app: MainWindow, base: Path) -> Path:
+    from itertools import count
+    from unittest.mock import patch
+
+    source = base / "Ведомость со странами.csv"
+    source.write_text(
+        "С 01.10.26 по 15.11.26\n"
+        "Склад;Страна происхождения;Номенклатура;Ед.;Начальный остаток;Приход;Расход;Конечный остаток;"
+        "Цена последнего поставщика;Оптовая надбавка;Розничная цена;Октябрь 2026 г.;Ноябрь 2026 г.\n"
+        "Мир;Беларусь;Пиво 0,5л;шт.;2;2;4;0,00;10,00;-100; ;1;3\n"
+        "Мир;Россия;Пиво 1л;шт.;4;1;2;3,00;5,00;60;8,00;1;1\n"
+        "Кореличи;Беларусь;Пиво 1л;шт.;3;2;3;2,00;3,00;33;4,00;2;1\n"
+        "Мир; ;Краска БТ-177 Бронза 0,5л;шт.;2;1;1;2,00;9,00;17;10,00;0;1\n",
+        encoding="utf-8",
+    )
+    with patch.object(app, "can_discard", return_value=True):
+        app.open_path(source)
+    root, tree, entry, countries = app.root, app.tree, app.cell_entry, app.country_tree
+    root.update()
+    assert tree["columns"][2:5] == ("volume", "price", "markup")
+    assert tree.heading("price", "text") == "Цена" and tree.heading("markup", "text") == "Надбавка"
+    assert tree.set("0", "price") == "10,00" and tree.set("0", "markup") == tree.set("0", "sold_amount") == ""
+    assert tree.set("0", "stock_amount") == "0" and tree.set("1", "sold_amount") == "16,00"
+
+    def country_value(name: str, column: str) -> str:
+        item = next(item for item in countries.get_children() if countries.set(item, "country") == name)
+        return countries.set(item, column)
+
+    assert app.tabs.tab(app.country_tab, "state") == "normal"
+    assert countries.heading("country", "text") == "Страна происхождения"
+    assert country_value("Не указана", "lines") == "1" and country_value("Беларусь", "sold_amount") == "12,00*"
+    assert country_value("Беларусь", "sold_volume") == "5"
+    app.tabs.select(app.country_tab)
+    root.update()
+    assert countries.winfo_ismapped()
+    app.tabs.select(app.detail_tab)
+    tree.focus_force()
+    root.update()
+    timestamps = count(20000, 1000)
+
+    def enter_markup(item: str, value: str) -> None:
+        _double_click_cell(app, item, "markup", next(timestamps))
+        entry.delete(0, "end")
+        entry.insert(0, value)
+        entry.focus_force()
+        entry.event_generate("<Return>")
+        root.update()
+
+    enter_markup("0", "20%")
+    assert entry.item is None and tree.set("0", "markup") == "20%" and app.rows[0].metrics[1] == Decimal(48)
+    assert Decimal(tree.set("0", "sold_amount").replace(",", ".")) == 48
+    assert Decimal(country_value("Беларусь", "sold_amount").replace(",", ".")) == 60
+    assert Decimal(app.summary_tree.set("40", "sold_amount").replace(",", ".")) == 76
+    with patch.object(messagebox, "showwarning") as warning:
+        enter_markup("0", "-100")
+        warning.assert_called_once()
+    assert entry.item == "0" and tree.set("0", "markup") == "20%"
+    entry.dismiss(focus_tree=True)
+    enter_markup("1", "100")
+    assert tree.set("1", "sold_amount") == "16,00" and app.rows[1].metrics[3] == 24
+
+    app.warehouse_selector.current(app.warehouse_options.index("Мир"))
+    app.group_filter.set("53")
+    app.redraw()
+    assert tree.get_children() == ("3",) and country_value("Беларусь", "lines") == "1"
+    assert Decimal(country_value("Беларусь", "sold_amount").replace(",", ".")) == 48
+    app.last_month.current(0)
+    app.last_month.event_generate("<<ComboboxSelected>>")
+    root.update()
+    assert app.rows[0].manual_markup == 20 and country_value("Беларусь", "stock_amount") == ""
+    assert Decimal(country_value("Беларусь", "sold_amount").replace(",", ".")) == 12
     return source
 
 
@@ -993,6 +1116,8 @@ def _self_test(marker: Path) -> int:
                     workbook.close()
                 assert not app.unsaved
                 volume_source = _check_volume_cells(app, base)
+                assert app.tabs.tab(app.country_tab, "state") == "hidden"
+                price_source = _check_price_and_country(app, base)
                 assert not errors, "\n".join(errors)
             finally:
                 root.destroy()
@@ -1008,6 +1133,8 @@ def _self_test(marker: Path) -> int:
                 assert restarted.period.sales_months == ("Октябрь 2026", "Ноябрь 2026")
                 assert restarted.rows[0].group == 40 and not restarted.rows[0].manual
                 assert restarted.rows[0].manual_volume is None and restarted.tree.set("0", "volume") == "0,5"
+                restarted.open_path(price_source)
+                assert restarted.rows[0].manual_markup is None and restarted.tree.set("0", "sold_amount") == ""
                 assert [path for path in profile.rglob("*") if path.is_file()] == [catalog_path]
             finally:
                 root.destroy()

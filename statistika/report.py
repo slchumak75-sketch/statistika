@@ -17,6 +17,7 @@ from openpyxl.worksheet.worksheet import Worksheet
 
 from statistika.catalog import GROUPS, Catalog
 from statistika.classifier import Classifier
+from statistika.pricing import amount_at_price
 from statistika.statement import Product, ReportPeriod, SOURCE_COLUMNS
 from statistika.volume import VOLUME_GROUPS, find_container_liters
 
@@ -37,7 +38,18 @@ class ReportRow:
     product: Product
     group: int | None = None
     manual: bool = False
-    manual_volume: Decimal | None = None  # Только в открытой ведомости, отдельно для каждой строки.
+    manual_volume: Decimal | None = None  # Ручные объёмы и надбавки живут только в открытой ведомости.
+    manual_markup: Decimal | None = None
+
+    @property
+    def metrics(self) -> tuple[Decimal | None, Decimal | None, Decimal | None, Decimal | None]:
+        product = self.product
+        base = product.supplier_price
+        if not product.can_use_markup or base is None or self.manual_markup is None:
+            return product.metrics
+        retail = base * (1 + self.manual_markup / 100)
+        sold, ending = product.sold_quantity, product.ending_quantity
+        return sold, amount_at_price(sold, retail), ending, amount_at_price(ending, retail)
 
     @property
     def volume_values(self) -> tuple[Decimal | None, Decimal | None, Decimal | None]:
@@ -102,8 +114,7 @@ def _total(values: Iterable[Decimal | None]) -> Total:
 
 
 @dataclass(frozen=True)
-class GroupSummary:
-    group: int | None
+class SummaryTotals:
     lines: int
     sold_quantity: Total
     sold_amount: Total
@@ -118,26 +129,43 @@ class GroupSummary:
         return self.sold_quantity, self.sold_amount, self.ending_quantity, self.ending_amount
 
 
+@dataclass(frozen=True)
+class GroupSummary(SummaryTotals):
+    group: int | None
+
+
+@dataclass(frozen=True)
+class CountrySummary(SummaryTotals):
+    country: str
+
+
+def _summary_values(rows: list[ReportRow]) -> tuple[int, Total, Total, Total, Total, Total, Total]:
+    metrics = [row.metrics for row in rows]
+    volumes = [row.volume_values for row in rows if row.group in VOLUME_GROUPS]
+    # Количества складываем в единицах ведомости; для «дал.» учитываем только применимые строки.
+    return (
+        len(rows),
+        _total(sold for sold, _, _, _ in metrics), _total(amount for _, amount, _, _ in metrics),
+        _total(ending for _, _, ending, _ in metrics), _total(amount for _, _, _, amount in metrics),
+        _total(sold for _, sold, _ in volumes), _total(ending for _, _, ending in volumes),
+    )
+
+
 def summarize_groups(rows: Iterable[ReportRow]) -> tuple[GroupSummary, ...]:
     groups: dict[int | None, list[ReportRow]] = defaultdict(list)
     for row in rows:
         groups[row.group].append(row)
-    summaries = []
-    for group in (*GROUPS, None):
-        members = groups[group]
-        products = [row.product for row in members]
-        sold_volume = ending_volume = Total(None, 0, len(members))
-        if group in VOLUME_GROUPS:
-            # Складываем произведения по строкам: объём тары у позиций одной группы может отличаться.
-            volumes = [row.volume_values[1:] for row in members]
-            sold_volume = _total(sold for sold, _ in volumes)
-            ending_volume = _total(ending for _, ending in volumes)
-        # Количества складываем в единицах ведомости, не делим по единицам и не пересчитываем их.
-        summaries.append(GroupSummary(
-            group, len(products), _total(p.sold_quantity for p in products), _total(p.sold_amount for p in products),
-            _total(p.ending_quantity for p in products), _total(p.ending_amount for p in products), sold_volume, ending_volume,
-        ))
-    return tuple(summaries)
+    return tuple(GroupSummary(*_summary_values(groups[group]), group=group) for group in (*GROUPS, None))
+
+
+def summarize_countries(rows: Iterable[ReportRow]) -> tuple[CountrySummary, ...]:
+    countries: dict[str, list[ReportRow]] = defaultdict(list)
+    for row in rows:
+        countries[row.product.origin_country.casefold()].append(row)
+    return tuple(
+        CountrySummary(*_summary_values(countries[key]), country=countries[key][0].product.origin_country)
+        for key in sorted(countries, key=lambda key: (not key, key))
+    )
 
 
 def display_number(value: Decimal | None, *, trim_zeros: bool = False) -> str:
@@ -248,7 +276,7 @@ def export_xlsx(
         if note := "\n".join(part for part in parts if part):
             _comment(sheet, 1, col, note)
     for index, row in enumerate(rows, start=2):
-        sheet.append((catalog.label(row.group) or None, row.product.name, *row.product.metrics))
+        sheet.append((catalog.label(row.group) or None, row.product.name, *row.metrics))
         for col in (1, 2):
             cell = sheet.cell(index, col)
             # Строки источника и справочника не интерпретируются как формулы.

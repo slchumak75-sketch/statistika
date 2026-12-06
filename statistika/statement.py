@@ -63,6 +63,7 @@ class Product:
     origin_country: str = ""
     supplier_price: Decimal | None = None
     can_use_markup: bool = False  # В ТМЦ: нулевой остаток в источнике и пустая ячейка розничной цены.
+    source_markup: Decimal | None = None  # Процент из ведомости, только для отображения.
 
     @property
     def metrics(self) -> tuple[Decimal | None, ...]:

@@ -42,7 +42,7 @@ def test_warehouse_profile_through_xlsx_and_report(tmp_path):
     layout = detect_warehouse_layout(sheet)
     assert layout == WarehouseLayout(
         3, 0, 4, 5, 8, 9, 13, (MonthColumn(2026, 10, 16), MonthColumn(2026, 11, 17)),
-        SourcePeriod(date(2026, 10, 1), date(2026, 11, 15)), supplier_price_column=11,
+        SourcePeriod(date(2026, 10, 1), date(2026, 11, 15)), supplier_price_column=11, markup_column=12,
     )
     assert layout.months_label == "Q:R"
     safe = import_warehouse_products(sheet, layout, SalesQuantity.UNKNOWN)

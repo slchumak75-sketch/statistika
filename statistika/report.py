@@ -91,6 +91,25 @@ def in_warehouse(row: ReportRow, warehouse: str | None) -> bool:
     return warehouse is None or row.product.warehouse == warehouse
 
 
+def markup_groups(rows: Iterable[ReportRow], warehouse: str | None) -> dict[int | None, list[ReportRow]]:
+    groups: dict[int | None, list[ReportRow]] = defaultdict(list)
+    for row in rows:
+        if row.product.can_use_markup and in_warehouse(row, warehouse):
+            groups[row.group].append(row)
+    return dict(groups)
+
+
+def fill_markups(rows: Iterable[ReportRow], percent: Decimal, *, replace_existing: bool = False) -> int:
+    if not percent.is_finite() or percent < 0:
+        raise ValueError("Надбавка должна быть неотрицательным числом.")
+    count = 0
+    for row in rows:
+        if row.product.can_use_markup and (replace_existing or row.manual_markup is None):
+            row.manual_markup = percent
+            count += 1
+    return count
+
+
 @dataclass(frozen=True)
 class Total:
     value: Decimal | None

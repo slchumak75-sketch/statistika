@@ -10,7 +10,7 @@ from enum import Enum
 
 from openpyxl.utils.cell import get_column_letter
 
-from statistika.pricing import amount_at_price, read_price
+from statistika.pricing import amount_at_price, read_markup_percent, read_price
 from statistika.statement import (
     ImportedProducts, Product, ReportPeriod, Sheet, SourcePeriod, StatementError, cell_at, find_source_period,
     is_missing_number, normalize_country, normalize_unit, parse_number,
@@ -92,6 +92,7 @@ class WarehouseLayout:
     source_period: SourcePeriod | None = None
     supplier_price_column: int | None = None
     country_column: int | None = None
+    markup_column: int | None = None
 
     @property
     def months_label(self) -> str:
@@ -129,6 +130,7 @@ def detect_warehouse_layout(sheet: Sheet) -> WarehouseLayout | None:
             texts.index("розничная цена"), tuple(sorted(months, key=lambda month: month.key)), source_period,
             supplier_price_column=optional_column("цена последнего поставщика"),
             country_column=optional_column("страна происхождения"),
+            markup_column=optional_column("оптовая надбавка", "надбавка"),
         )
     return None
 
@@ -168,7 +170,7 @@ def import_warehouse_products(
     outflow = get_column_letter(layout.outflow_column + 1)
     stock = get_column_letter(layout.ending_column + 1)
     price = get_column_letter(layout.price_column + 1)
-    supplier_col, country_col = layout.supplier_price_column, layout.country_column
+    supplier_col, country_col, markup_col = layout.supplier_price_column, layout.country_column, layout.markup_column
     fallback_note = ""
     if supplier_col is not None:
         supplier = get_column_letter(supplier_col + 1)
@@ -221,6 +223,7 @@ def import_warehouse_products(
             origin_country=normalize_country(cell_at(row, country_col)) if country_col is not None else "",
             supplier_price=supplier_price,
             can_use_markup=needs_markup and snapshot_qty == 0,
+            source_markup=read_markup_percent(cell_at(row, markup_col)) if markup_col is not None else None,
         ))
     if not products:
         raise StatementError("В ведомости ТМЦ нет товарных строк с показателями.")

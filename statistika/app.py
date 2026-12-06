@@ -7,20 +7,22 @@ import os
 import tempfile
 import tkinter as tk
 import traceback
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from decimal import Decimal
 from pathlib import Path
 from tkinter import filedialog, font, messagebox, ttk
 
 from statistika.catalog import GROUPS, Catalog, CatalogError, load_catalog, local_catalog_path
-from statistika.dialogs import CatalogDialog, ColumnMappingDialog, SheetDialog
+from statistika.cell_fields import CellFields
+from statistika.dialogs import CatalogDialog, ColumnMappingDialog, GroupMarkupDialog, ProductFilterDialog, SheetDialog
 from statistika.inline_entry import InlineEntry
 from statistika.inline_picker import InlineGroupPicker
 from statistika.pricing import parse_markup_percent
+from statistika.product_filters import ProductFilterColumn, ProductFilters, product_filter_choices
 from statistika.report import (
     ALL_WAREHOUSES, RESULT_COLUMNS, SUMMARY_COLUMNS, CountrySummary, ReportRow, SummaryTotals,
-    display_number, display_quantity, display_total, export_xlsx, in_warehouse, refresh_groups,
-    summarize_countries, summarize_groups, warehouses,
+    display_number, display_quantity, display_total, export_xlsx, fill_markups, in_warehouse,
+    markup_groups, refresh_groups, summarize_countries, summarize_groups, warehouses,
 )
 from statistika.statement import ImportedProducts, ReportPeriod, Sheet, StatementError, guess_plan, import_products, list_sheets, read_sheet
 from statistika.volume import parse_container_liters
@@ -37,6 +39,9 @@ _SOLD_QUANTITY_HEADER = "Продано, шт."
 _ALL_ROWS, _ASSIGNED_ROWS, _UNASSIGNED_ROWS = "all", "assigned", "unassigned"
 _GROUP_FILTER_PRESETS = {
     _ALL_ROWS: "Все строки", _ASSIGNED_ROWS: "Только с группой", _UNASSIGNED_ROWS: "Только без группы",
+}
+_PRODUCT_FILTER_HEADERS: dict[ProductFilterColumn, str] = {
+    "name": RESULT_COLUMNS[1], "country": "Страна происхождения",
 }
 _SALES_LABELS = {
     SalesQuantity.MONTHS: "За выбранные месяцы",
@@ -87,6 +92,7 @@ class MainWindow:
         self.month_range: tuple[int, int] | None = None
         self.warehouse_options: tuple[str | None, ...] = (None,)
         self.group_filter = tk.StringVar(value=_ALL_ROWS)
+        self.product_filters = ProductFilters()
         self.sales_choice = tk.StringVar(value=SalesQuantity.UNKNOWN.value)
         self.stats_text = tk.StringVar(value="Строк: 0")
         self.source_name = ""
@@ -169,11 +175,11 @@ class MainWindow:
         table.rowconfigure(0, weight=1)
         columns = (
             ("group", RESULT_COLUMNS[0], 195, 150),
-            ("name", RESULT_COLUMNS[1], 250, 170),
-            ("country", "Страна происхождения", 170, 145),
+            ("name", _PRODUCT_FILTER_HEADERS["name"], 250, 170),
+            ("country", _PRODUCT_FILTER_HEADERS["country"], 170, 145),
             ("volume", "Объём тары, л", 108, 108),
             ("price", "Цена", 82, 70),
-            ("markup", "Надбавка", 89, 80),
+            ("markup", "Надбавка ▾", 96, 85),
             ("sold_qty", _SOLD_QUANTITY_HEADER, 102, 102),
             ("sold_amount", "Продано, руб.", 104, 104),
             ("stock_qty", "Остаток, шт.", 102, 102),
@@ -185,7 +191,9 @@ class MainWindow:
         self.tree.grid(row=0, column=0, sticky="nsew")
         heading_font = font.nametofont("TkDefaultFont", root=self.root)
         for index, (name, title, width, minwidth) in enumerate(columns):
-            label = f"{title} ▾" if name in ("group", "sold_qty") else title
+            label = f"{title} ✓ ▾" if name in _PRODUCT_FILTER_HEADERS else (
+                f"{title} ▾" if name in ("group", "sold_qty") else title
+            )
             minwidth = max(minwidth, heading_font.measure(label) + 14)
             self.tree.heading(name, text=title, anchor="w" if index < 3 else "center")
             self.tree.column(name, width=max(width, minwidth), minwidth=minwidth,
@@ -193,23 +201,30 @@ class MainWindow:
         self.group_menu = tk.Menu(self.tree, tearoff=False)
         self.sales_menu = tk.Menu(self.tree, tearoff=False)
         self.tree.heading("group", command=self.open_group_filter)
+        for column in _PRODUCT_FILTER_HEADERS:
+            self.tree.heading(column, command=lambda field=column: self.open_product_filter(field))
+        self.tree.heading("markup", command=self.open_group_markup)
         sy = ttk.Scrollbar(table, orient="vertical", command=self.tree.yview)
         sx = ttk.Scrollbar(table, orient="horizontal", command=self.tree.xview)
         sy.grid(row=0, column=1, sticky="ns")
         sx.grid(row=1, column=0, sticky="ew")
         self.picker = InlineGroupPicker(self.tree, self.assign_group)
         self.cell_entry = InlineEntry(self.tree)
+        self.markup_fields = CellFields(
+            self.tree, "markup", lambda item: self.rows[int(item)].product.can_use_markup, self.edit_markup,
+        )
 
         def update_scrollbar(bar, first, last) -> None:
             if bar.get() != (float(first), float(last)):
                 self.dismiss_cell_controls()
             bar.set(first, last)
+            self.markup_fields.refresh()
 
         self.tree.configure(yscrollcommand=lambda a, b: update_scrollbar(sy, a, b),
                             xscrollcommand=lambda a, b: update_scrollbar(sx, a, b))
         self.tree.tag_configure("odd", background="#f1f6fc")
         self.tree.bind("<Return>", self.edit_selected)
-        self.tree.bind("<ButtonRelease-1>", self._click_cell)
+        self.tree.bind("<ButtonRelease-1>", self._click_cell, add="+")
         self.tree.bind("<Double-Button-1>", self._open_cell_entry)
         self.empty = ttk.Label(table, text="", style="Empty.TLabel", justify="center")
         self.summary_tree = self._draw_summary(self.summary_tab, "group", "Группа")
@@ -253,7 +268,7 @@ class MainWindow:
             (str(group.group), self.catalog.short_label(group.group) or "Без группы", group)
             for group in (summarize_groups(rows) if self.rows else ())
         ))
-        countries = summarize_countries(rows) if self.tabs.tab(self.country_tab, "state") != "hidden" else ()
+        countries = summarize_countries(rows) if self.has_country_column() else ()
         self.fill_summary(self.country_tree, (
             (str(index), country.country or "Не указана", country) for index, country in enumerate(countries)
         ))
@@ -349,6 +364,7 @@ class MainWindow:
         self.classify()
         self.unsaved.clear()
         self.group_filter.set(_ALL_ROWS)
+        self.product_filters = ProductFilters()
         available = warehouses(self.rows)
         self.warehouse_options = (None, *available)
         self.warehouse_selector.configure(values=(ALL_WAREHOUSES, *available), state="readonly" if available else "disabled")
@@ -455,6 +471,21 @@ class MainWindow:
                                  variable=self.group_filter, value=str(number), command=self.redraw)
         self.popup_table_menu(menu)
 
+    def open_product_filter(self, column: ProductFilterColumn) -> None:
+        if not self.rows or (column == "country" and not self.has_country_column()):
+            return
+        self.dismiss_cell_controls()
+        choices = product_filter_choices((row.product for _, row in self.visible_rows(skip=column)), column)
+        previous = getattr(self.product_filters, column)
+        dialog = ProductFilterDialog(self.root, _PRODUCT_FILTER_HEADERS[column], choices, previous)
+        dialog.show(focus=dialog.search)
+        if dialog.accepted and dialog.result != previous:
+            setattr(self.product_filters, column, dialog.result)
+            self.redraw()
+
+    def has_country_column(self) -> bool:
+        return self.tabs.tab(self.country_tab, "state") != "hidden"
+
     def open_sales_menu(self) -> None:
         if not self.sales_options:
             return
@@ -483,25 +514,33 @@ class MainWindow:
             return group is None
         return group is not None and str(group) == selected
 
+    def visible_rows(self, *, skip: ProductFilterColumn | None = None) -> Iterator[tuple[int, ReportRow]]:
+        warehouse = self.active_warehouse()
+        group_filter = self.group_filter.get()
+        for index, row in enumerate(self.rows):
+            if (in_warehouse(row, warehouse) and self.matches_group_filter(row.group, group_filter)
+                    and self.product_filters.matches(row.product, skip=skip)):
+                yield index, row
+
     def redraw(self, *, keep_position: bool = False) -> None:
         self.dismiss_cell_controls()
         selection = self.tree.selection() if keep_position else ()
         x = self.tree.xview()[0] if keep_position else 0
         y = self.tree.yview()[0] if keep_position else 0
         self.tree.delete(*self.tree.get_children())
-        visible = 0
         selected_group = self.group_filter.get()
         heading = RESULT_COLUMNS[0] if selected_group == _ALL_ROWS else _GROUP_FILTER_PRESETS.get(
             selected_group, f"Группа №{selected_group}",
         )
         self.tree.heading("group", text=f"{heading} ▾")
-        warehouse = self.active_warehouse()
-        for index, row in enumerate(self.rows):
-            if not in_warehouse(row, warehouse) or not self.matches_group_filter(row.group, selected_group):
-                continue
+        for column, title in _PRODUCT_FILTER_HEADERS.items():
+            active = " ✓" if getattr(self.product_filters, column) is not None else ""
+            label = f"{title}{active} ▾" if column == "name" or self.has_country_column() else title
+            self.tree.heading(column, text=label)
+        for visible, (index, row) in enumerate(self.visible_rows()):
             liters, sold_volume, stock_volume = row.volume_values
             sold, sold_amount, ending, ending_amount = row.metrics
-            markup = _markup_text(row.manual_markup) if row.product.can_use_markup else "—"
+            markup = _markup_text(row.manual_markup if row.product.can_use_markup else row.product.source_markup)
             self.tree.insert("", "end", iid=str(index), values=(
                 self.catalog.short_label(row.group), row.product.name, row.product.origin_country,
                 display_number(liters, trim_zeros=True),
@@ -510,13 +549,13 @@ class MainWindow:
                 display_quantity(ending, row.product.unit, trim_zeros=True), display_number(ending_amount),
                 display_number(sold_volume, trim_zeros=True), display_number(stock_volume, trim_zeros=True),
             ), tags=("odd",) if visible % 2 else ())
-            visible += 1
         if keep_position:
             self.tree.xview_moveto(x)
             self.tree.yview_moveto(y)
             if selection and self.tree.exists(selection[0]):
                 self.tree.selection_set(selection[0])
                 self.tree.focus(selection[0])
+        self.markup_fields.refresh()
         selected_rows = self.warehouse_rows()
         self.refresh_counters(selected_rows)
         self.refresh_summaries(selected_rows)
@@ -536,26 +575,32 @@ class MainWindow:
         selection = self.tree.selection()
         return int(selection[0]) if selection else None
 
-    def _open_cell_entry(self, event) -> str | None:
+    def clicked_cell(self, event) -> tuple[str, str] | None:
         if self.tree.identify_region(event.x, event.y) != "cell":
             return None
         item = self.tree.identify_row(event.y)
-        display_column = self.tree.identify_column(event.x)
-        if not item or not display_column:
+        column = self.tree.identify_column(event.x)
+        return (item, self.tree.column(column, "id")) if item and column else None
+
+    def _open_cell_entry(self, event) -> str | None:
+        cell = self.clicked_cell(event)
+        if cell is None or cell[1] not in ("name", "volume"):
             return None
-        column = self.tree.column(display_column, "id")
-        if column not in ("name", "volume", "markup"):
-            return None
+        item, column = cell
         self.picker.dismiss()
-        row = self.rows[int(item)]
         self.tree.selection_set(item)
         if column == "name":
-            self.cell_entry.open(item, column, row.product.name)
-        elif column == "volume":
+            self.cell_entry.open(item, column, self.rows[int(item)].product.name)
+        else:
             self.cell_entry.open(item, column, self.tree.set(item, column), self.apply_volume)
-        elif row.product.can_use_markup:
-            self.cell_entry.open(item, column, self.tree.set(item, column), self.apply_markup)
         return "break"
+
+    def edit_markup(self, item: str) -> None:
+        if self.rows[int(item)].product.can_use_markup:
+            self.picker.dismiss()
+            self.tree.selection_set(item)
+            self.tree.focus(item)
+            self.cell_entry.open(item, "markup", self.tree.set(item, "markup"), self.apply_markup)
 
     def update_volume_cells(self, item: str) -> None:
         for column, value in zip(_VOLUME_COLUMNS, self.rows[int(item)].volume_values, strict=True):
@@ -586,16 +631,40 @@ class MainWindow:
         self.tree.set(item, "markup", _markup_text(percent))
         self.tree.set(item, "sold_amount", display_number(sold_amount))
         self.tree.set(item, "stock_amount", display_number(ending_amount))
+        self.markup_fields.refresh()
         self.refresh_summaries(self.warehouse_rows())
         return True
 
-    def _click_cell(self, event) -> None:
-        if self.tree.identify_region(event.x, event.y) != "cell" or self.tree.identify_column(event.x) != "#1":
+    def open_group_markup(self) -> None:
+        self.dismiss_cell_controls()
+        warehouse = self.active_warehouse()
+        groups = markup_groups(self.rows, warehouse)
+        if not groups:
+            messagebox.showinfo("Надбавка для группы", "На выбранном складе нет строк, где можно ввести надбавку.", parent=self.root)
             return
-        item = self.tree.identify_row(event.y)
-        if item:
-            self.tree.selection_set(item)
-            self.edit_selected()
+        counts = {group: (len(rows), sum(row.manual_markup is not None for row in rows)) for group, rows in groups.items()}
+        dialog = GroupMarkupDialog(self.root, self.catalog, warehouse or ALL_WAREHOUSES, counts)
+        selected = self.group_filter.get()
+        if selected == _UNASSIGNED_ROWS:
+            dialog.preselect(None)
+        elif selected.isdecimal():
+            dialog.preselect(int(selected))
+        dialog.show(focus=dialog.percent if dialog.group.current() >= 0 else dialog.group)
+        if dialog.result is not None:
+            group, percent, replace_existing = dialog.result
+            count = fill_markups(groups[group], percent, replace_existing=replace_existing)
+            if count:
+                self.redraw(keep_position=True)
+                self.stats_text.set(f"Надбавка {_markup_text(percent)} · Строк: {count}")
+
+    def _click_cell(self, event) -> None:
+        if (cell := self.clicked_cell(event)) is not None:
+            item, column = cell
+            if column == "group":
+                self.tree.selection_set(item)
+                self.edit_selected()
+            elif column == "markup":
+                self.edit_markup(item)
 
     def edit_selected(self, _event=None) -> str:
         index = self.selected_index()
@@ -621,6 +690,7 @@ class MainWindow:
         else:
             self.tree.set(item, "group", self.catalog.short_label(row.group))
             self.update_volume_cells(item)
+        self.markup_fields.refresh()
         selected_rows = self.warehouse_rows()
         self.refresh_counters(selected_rows)
         self.refresh_summaries(selected_rows)
@@ -779,9 +849,32 @@ def _check_volume_cells(app: MainWindow, base: Path) -> Path:
     return source
 
 
+def _click_markup_cell(app: MainWindow, item: str, now: int, *, opens: bool) -> None:
+    tree = app.tree
+    tree.see(item)
+    app.root.update()
+    x, y, width, height = tree.bbox(item, "markup")
+    left, right = max(1, x), min(tree.winfo_width() - 1, x + width)
+    assert left < right
+    px, py = (left + right) // 2, y + height // 2
+    field = next((widget for widget in app.markup_fields.fields if widget.winfo_ismapped()
+                  and widget.winfo_x() <= px < widget.winfo_x() + widget.winfo_width()
+                  and widget.winfo_y() <= py < widget.winfo_y() + widget.winfo_height()), None)
+    assert bool(field) == opens, f"Неожиданная рамка надбавки в строке {item}"
+    if field is not None:
+        field.event_generate("<ButtonPress-1>", x=px - field.winfo_x(), y=py - field.winfo_y(), time=now)
+    else:
+        tree.event_generate("<ButtonPress-1>", x=px, y=py, time=now)
+        tree.event_generate("<ButtonRelease-1>", x=px, y=py, time=now + 20)
+    app.root.update()
+    assert app.cell_entry.item == (item if opens else None) and bool(app.cell_entry.winfo_ismapped()) == opens
+
+
 def _check_price_and_country(app: MainWindow, base: Path) -> Path:
     from itertools import count
     from unittest.mock import patch
+
+    from openpyxl import load_workbook
 
     source = base / "Ведомость со странами.csv"
     source.write_text(
@@ -791,7 +884,10 @@ def _check_price_and_country(app: MainWindow, base: Path) -> Path:
         "Мир;Беларусь;Пиво 0,5л;шт.;2;2;4;0,00;10,00;-100; ;1;3\n"
         "Мир;Россия;Пиво 1л;шт.;4;1;2;3,00;5,00;60;8,00;1;1\n"
         "Кореличи;Беларусь;Пиво 1л;шт.;3;2;3;2,00;3,00;33;4,00;2;1\n"
-        "Мир; ;Краска БТ-177 Бронза 0,5л;шт.;2;1;1;2,00;9,00;17;10,00;0;1\n",
+        "Мир; ;Краска БТ-177 Бронза 0,5л;шт.;2;1;1;2,00;9,00;17;10,00;0;1\n"
+        "Мир;Россия;Пиво 0,33л;шт.;3;0;3;0,00;5,00;-100;;2;1\n"
+        "Кореличи;Россия;Пиво светлое 0,5л;шт.;2;1;3;0;6;-100;;1;2\n"
+        "Мир;Россия;Водка 0,5л;шт.;1;1;2;0;8;-100;;1;1\n",
         encoding="utf-8",
     )
     with patch.object(app, "can_discard", return_value=True):
@@ -799,9 +895,12 @@ def _check_price_and_country(app: MainWindow, base: Path) -> Path:
     root, tree, entry, countries = app.root, app.tree, app.cell_entry, app.country_tree
     root.update()
     assert tree["columns"][1:6] == ("name", "country", "volume", "price", "markup")
-    assert tree.heading("country", "text") == "Страна происхождения"
-    assert tuple(tree.set(item, "country") for item in tree.get_children()) == ("Беларусь", "Россия", "Беларусь", "")
-    assert tree.heading("price", "text") == "Цена" and tree.heading("markup", "text") == "Надбавка"
+    assert tree.heading("name", "text") == "Наименование товара ▾"
+    assert tree.heading("country", "text") == "Страна происхождения ▾"
+    assert tuple(tree.set(item, "country") for item in tree.get_children()) == (
+        "Беларусь", "Россия", "Беларусь", "", "Россия", "Россия", "Россия",
+    )
+    assert tree.heading("price", "text") == "Цена" and tree.heading("markup", "text") == "Надбавка ▾"
     assert tree.set("0", "price") == "10,00" and tree.set("0", "markup") == tree.set("0", "sold_amount") == ""
     assert tree.set("0", "stock_amount") == "0" and tree.set("1", "sold_amount") == "16,00"
 
@@ -824,8 +923,37 @@ def _check_price_and_country(app: MainWindow, base: Path) -> Path:
     root.update()
     timestamps = count(20000, 1000)
 
+    def choose_filter(column: ProductFilterColumn, search: str | None, expected: str = "") -> None:
+        def choose(dialog, *, focus):
+            assert focus is dialog.search
+            if search is None:
+                dialog.reset_button.invoke()
+                return
+            dialog.query.set("нет такого товара или страны для CI")
+            assert dialog.options.size() == 0 and dialog.apply_button.instate(["disabled"])
+            dialog.query.set(search)
+            assert dialog.options.get(0, "end") == (expected,)
+            dialog.apply_button.invoke()
+
+        with patch.object(ProductFilterDialog, "show", choose):
+            root.tk.call(tree.heading(column, "command"))
+        root.update()
+
+    choose_filter("name", "ПИВО 1Л", "Пиво 1л")
+    assert tree.get_children() == ("1", "2") and "✓" in tree.heading("name", "text")
+    choose_filter("country", "белАрусЬ", "Беларусь")
+    assert tree.get_children() == ("2",) and "✓" in tree.heading("country", "text")
+    assert country_value("Беларусь", "sold_amount") == "12,00*"
+    choose_filter("name", None)
+    assert tree.get_children() == ("0", "2")
+    choose_filter("country", None)
+    choose_filter("country", "не указана", "Не указана (пустая ячейка)")
+    assert tree.get_children() == ("3",) and tree.set("3", "country") == ""
+    choose_filter("country", None)
+    assert len(tree.get_children()) == 7 and app.product_filters == ProductFilters()
+
     def enter_markup(item: str, value: str) -> None:
-        _double_click_cell(app, item, "markup", next(timestamps))
+        _click_markup_cell(app, item, next(timestamps), opens=True)
         entry.delete(0, "end")
         entry.insert(0, value)
         entry.focus_force()
@@ -837,15 +965,16 @@ def _check_price_and_country(app: MainWindow, base: Path) -> Path:
     assert Decimal(tree.set("0", "sold_amount").replace(",", ".")) == 48
     assert Decimal(country_value("Беларусь", "sold_amount").replace(",", ".")) == 60
     assert country_value("Беларусь", "sales_share") == "69,77%"
-    assert Decimal(app.summary_tree.set("40", "sold_amount").replace(",", ".")) == 76
+    beer_amount = app.summary_tree.set("40", "sold_amount")
+    assert beer_amount.endswith("*") and Decimal(beer_amount[:-1].replace(",", ".")) == 76
     with patch.object(messagebox, "showwarning") as warning:
         enter_markup("0", "-100")
         warning.assert_called_once()
     assert entry.item == "0" and tree.set("0", "markup") == "20%"
     entry.dismiss(focus_tree=True)
-    _double_click_cell(app, "1", "markup", next(timestamps), opens=False)
+    _click_markup_cell(app, "1", next(timestamps), opens=False)
     assert not app.apply_markup("1", "100") and app.rows[1].manual_markup is None
-    assert tree.set("1", "markup") == "—" and tree.set("1", "sold_amount") == "16,00" and app.rows[1].metrics[3] == 24
+    assert tree.set("1", "markup") == "60%" and tree.set("1", "sold_amount") == "16,00" and app.rows[1].metrics[3] == 24
 
     app.warehouse_selector.current(app.warehouse_options.index("Мир"))
     app.group_filter.set("53")
@@ -862,15 +991,68 @@ def _check_price_and_country(app: MainWindow, base: Path) -> Path:
     app.group_filter.set(_ALL_ROWS)
     app.redraw()
     root.update()
-    assert tree.set("1", "stock_qty") == "" and tree.set("1", "markup") == "—"
-    _double_click_cell(app, "1", "markup", next(timestamps), opens=False)
+    assert tree.set("1", "stock_qty") == "" and tree.set("1", "markup") == "60%"
+    _click_markup_cell(app, "1", next(timestamps), opens=False)
+
+    app.group_filter.set("40")
+    app.redraw()
+    choose_filter("name", "Пиво 0,5л", "Пиво 0,5л")
+    assert tree.get_children() == ("0",)
+
+    def fill_group_markup(dialog, *, focus):
+        assert focus is dialog.percent and dialog.groups[dialog.group.current()] == 40
+        assert not dialog.replace_existing.get() and dialog.target_count() == 1
+        dialog.percent.insert(0, "30%")
+        dialog.apply_button.invoke()
+
+    with patch.object(GroupMarkupDialog, "show", fill_group_markup):
+        root.tk.call(tree.heading("markup", "command"))
+    root.update()
+    assert tree.get_children() == ("0",) and tree.set("0", "markup") == "20%"
+    assert [row.manual_markup for row in app.rows] == [20, None, None, None, 30, None, None]
+    russian_amount = country_value("Россия", "sold_amount")
+    assert app.rows[4].metrics[1] == 13 and russian_amount.endswith("*")
+    assert Decimal(russian_amount[:-1].replace(",", ".")) == 21
+    assert country_value("Беларусь", "sales_share") == "36,36%"
+    target = base / "Экспорт при фильтрах.xlsx"
+    with patch.object(filedialog, "asksaveasfilename", return_value=str(target)):
+        app.save_report()
+    book = load_workbook(target)
+    try:
+        detail, summary = book.worksheets
+        assert detail.max_row == 6 and detail.max_column == summary.max_column == 6
+        assert [cell.value for cell in detail["D"][1:]] == [12, 8, 0, 13, None]
+    finally:
+        book.close()
     app.apply_period(SalesQuantity.UNKNOWN, app.month_range)
+    assert app.product_filters.name == "Пиво 0,5л" and tree.get_children() == ("0",)
     assert all(countries.set(item, "sales_share") == "" for item in countries.get_children())
     return source
 
 
+def _check_markup_scrolling(app: MainWindow, source: Path) -> None:
+    lines = source.read_text(encoding="utf-8").splitlines(keepends=True)
+    path = source.with_name("Прокрутка.csv")
+    path.write_text("".join(lines[:2] + lines[2:4] * 40), encoding="utf-8")
+    app.open_path(path)
+    root, tree = app.root, app.tree
+    root.update()
+    _click_markup_cell(app, "0", 42000, opens=True)
+    assert 0 < len(app.markup_fields.fields) < len(app.rows)
+    tree.yview_moveto(1)
+    root.update()
+    assert app.cell_entry.item is None
+    _click_markup_cell(app, "78", 43000, opens=True)
+    x = tree.bbox("78", "markup")[0]
+    tree.xview_moveto(1)
+    root.update()
+    assert app.cell_entry.item is None and tree.bbox("78", "markup")[0] < x
+    _click_markup_cell(app, "78", 44000, opens=True)
+
+
 def _self_test(marker: Path) -> int:
     """Проверка запуска собранного EXE, Tk и упакованных данных на Windows-раннере."""
+    from unicodedata import normalize
     from unittest.mock import patch
 
     from openpyxl import Workbook, load_workbook
@@ -922,8 +1104,21 @@ def _self_test(marker: Path) -> int:
                 assert editor.tree["columns"] == ("enabled", "phrase", "exclude", "delete")
                 assert editor.tree.heading("exclude", "text") == "Исключение"
                 assert not hasattr(editor, "group") and not hasattr(catalog_editor, "restore_button")
+
+                def assert_phrases_in_order() -> None:
+                    phrases: dict[str, list[str]] = {}
+                    for item in editor.tree.get_children():
+                        if ":" in item:
+                            phrases.setdefault(item.split(":")[0], []).append(editor.tree.set(item, "phrase"))
+                    assert phrases and all(
+                        values == sorted(values, key=lambda value: normalize("NFKC", value).casefold().replace("ё", "е\uffff"))
+                        for values in phrases.values()
+                    )
+
+                assert_phrases_in_order()
                 editor.query.set("ГЕЛЬ")
                 assert {"57", "63"} <= {item.split(":")[0] for item in editor.tree.get_children()}
+                assert_phrases_in_order()
                 catalog_editor.rule_group.current(1 + GROUPS.index(57))
                 catalog_editor.rule_group.event_generate("<<ComboboxSelected>>")
                 root.update()
@@ -1150,6 +1345,7 @@ def _self_test(marker: Path) -> int:
                 volume_source = _check_volume_cells(app, base)
                 assert app.tabs.tab(app.country_tab, "state") == "hidden"
                 price_source = _check_price_and_country(app, base)
+                _check_markup_scrolling(app, price_source)
                 assert not errors, "\n".join(errors)
             finally:
                 root.destroy()

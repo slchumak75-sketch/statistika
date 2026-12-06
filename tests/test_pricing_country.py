@@ -4,8 +4,8 @@ import pytest
 from openpyxl import Workbook, load_workbook
 
 from statistika.catalog import builtin_catalog
-from statistika.pricing import parse_markup_percent
-from statistika.report import ReportRow, export_xlsx, in_warehouse, summarize_countries, summarize_groups
+from statistika.pricing import parse_markup_percent, read_markup_percent
+from statistika.report import ReportRow, export_xlsx, fill_markups, in_warehouse, markup_groups, summarize_countries, summarize_groups
 from statistika.statement import Product, Sheet, guess_plan, import_products, read_sheet
 from statistika.warehouse import SalesQuantity, detect_warehouse_layout, import_warehouse_products
 
@@ -37,6 +37,36 @@ def test_invalid_markup_cannot_overwrite_existing_value(text):
         parse_markup_percent(text)
 
 
+@pytest.mark.parametrize(("raw", "expected"), [
+    (-100, Decimal(-100)), ("−100 %", Decimal(-100)), (" 35,25% ", Decimal("35.25")), (0, Decimal(0)),
+    (None, None), ("—", None), ("10%\n20%", None), ("20%%", None),
+])
+def test_source_markup_is_in_percentage_points_and_may_be_negative(raw, expected):
+    assert read_markup_percent(raw) == expected
+
+
+def test_group_markup_fills_only_eligible_rows_in_the_group_and_warehouse():
+    sheet = Sheet((
+        _HEADERS, stock_row("Пиво 1л"), stock_row("Пиво 0,5л"), stock_row("Пиво 2л", ending=2, retail=8),
+        stock_row("Пиво 1л", warehouse="Кореличи"), stock_row("Краска"),
+    ))
+    result = import_warehouse_products(sheet, detect_warehouse_layout(sheet), SalesQuantity.MONTHS)
+    rows = [ReportRow(p, 40 if i < 4 else 53) for i, p in enumerate(result.products)]
+    first, second, locked, elsewhere, other_group = rows
+    first.manual_markup = Decimal(0)
+    assert markup_groups(rows, None)[40] == [first, second, elsewhere]
+    groups = markup_groups(rows, "Мир")
+    assert groups == {40: [first, second], 53: [other_group]}
+    assert fill_markups(groups[40], Decimal(20)) == 1
+    assert [row.manual_markup for row in rows] == [0, 20, None, None, None]
+    assert (first.metrics[1], second.metrics[1], locked.metrics[1], elsewhere.metrics[1]) == (
+        Decimal("51.25"), Decimal("61.5"), Decimal(40), None,
+    )
+    assert fill_markups(groups[40], Decimal(30)) == 0
+    assert fill_markups((*groups[40], locked), Decimal(25), replace_existing=True) == 2
+    assert [row.manual_markup for row in rows] == [25, 25, None, None, None]
+
+
 def test_new_xlsx_prices_country_and_recalculation(tmp_path):
     path = tmp_path / "Ведомость статистика.xlsx"
     workbook = Workbook()
@@ -47,6 +77,9 @@ def test_new_xlsx_prices_country_and_recalculation(tmp_path):
     sheet.append(stock_row("Пиво 0,5л"))
     sheet.append(stock_row("Пиво 1л", ending="2.50", supplier="2,10", retail="8,90"))
     sheet.append(stock_row("Сверло", ending="2.00", retail="18.99\n19.51", country="Китай"))
+    sheet["N4"] = 35
+    sheet["N4"].number_format = '0"%"'
+    sheet["N5"] = "12,5 %"
     workbook.save(path)
     workbook.close()
 
@@ -59,6 +92,8 @@ def test_new_xlsx_prices_country_and_recalculation(tmp_path):
     assert [product.origin_country for product in imported.products] == ["Беларусь", "Беларусь", "Китай"]
     assert [product.supplier_price for product in imported.products] == [Decimal("10.25"), Decimal("2.1"), Decimal("10.25")]
     assert [product.can_use_markup for product in imported.products] == [True, False, False]
+    assert layout.markup_column == 13
+    assert [product.source_markup for product in imported.products] == [-100, 35, Decimal("12.5")]
     sold_out, in_stock, ambiguous = [ReportRow(p, 40 if p.origin_country == "Беларусь" else 53) for p in imported.products]
     assert sold_out.metrics == (5, None, 0, 0) and sold_out.manual_markup is None
     for row in (sold_out, in_stock, ambiguous):
@@ -88,6 +123,7 @@ def test_new_xlsx_prices_country_and_recalculation(tmp_path):
         workbook.close()
 
     early = import_warehouse_products(sheet, layout, SalesQuantity.MONTHS, (1, 1))
+    assert [product.source_markup for product in early.products] == [-100, 35, Decimal("12.5")]
     sold_out.product = early.products[0]
     assert sold_out.metrics == (2, Decimal("24.6"), None, None)
     assert sold_out.manual_markup == 20
@@ -162,11 +198,13 @@ def test_country_sales_share_remains_blank_if_total_is_missing_or_zero(amounts):
 
 
 def test_optional_duplicate_source_fields_do_not_take_an_arbitrary_column():
-    sheet = Sheet(((*_HEADERS, "Страна  происхождения", "Цена последнего поставщика"), stock_row("Товар")))
+    sheet = Sheet(((*_HEADERS, "Страна  происхождения", "Цена последнего поставщика", "Надбавка"), stock_row("Товар")))
     layout = detect_warehouse_layout(sheet)
     assert layout is not None and layout.country_column is None and layout.supplier_price_column is None
+    assert layout.markup_column is None
     result = import_warehouse_products(sheet, layout, SalesQuantity.MONTHS)
     assert not result.has_origin_country and result.products[0].supplier_price is None
+    assert result.products[0].source_markup is None
 
 
 def test_general_statement_keeps_explicit_amounts_and_imports_country():

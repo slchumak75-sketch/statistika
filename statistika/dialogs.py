@@ -1,9 +1,10 @@
-"""Диалоги справочника и импорта ведомости (Tkinter)."""
+"""Диалоги таблицы, справочника и импорта ведомости (Tkinter)."""
 
 from __future__ import annotations
 
 import tkinter as tk
 from dataclasses import replace
+from decimal import Decimal
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
@@ -13,6 +14,7 @@ from openpyxl.utils.cell import get_column_letter
 from statistika.catalog import (
     GROUPS, PDF_GROUPS, Catalog, CatalogError, builtin_catalog, extract_pdf_text, format_points, parse_points, save_catalog,
 )
+from statistika.pricing import parse_markup_percent
 from statistika.rule_editor import RuleEditor
 from statistika.statement import SOURCE_COLUMNS, ImportedProducts, ImportPlan, Sheet, StatementError, column_headers, import_products
 
@@ -25,7 +27,7 @@ class Modal(tk.Toplevel):
         self.transient(parent)
         self.bind("<Escape>", lambda _event: self.destroy())
 
-    def show(self) -> None:
+    def show(self, *, focus: tk.Misc | None = None) -> None:
         self.update_idletasks()
         parent = self.master
         x = max(0, parent.winfo_rootx() + (parent.winfo_width() - self.winfo_reqwidth()) // 2)
@@ -34,7 +36,7 @@ class Modal(tk.Toplevel):
         self.deiconify()
         self.wait_visibility()
         self.grab_set()
-        self.focus_set()
+        (focus or self).focus_set()
         self.wait_window()
 
     def footer(self, body: ttk.Frame, row: int, action: str, command) -> ttk.Button:
@@ -60,6 +62,148 @@ def _set_text(widget: tk.Text, text: str) -> None:
     widget.delete("1.0", "end")
     widget.insert("1.0", text)
     widget.edit_reset()
+
+
+class ProductFilterDialog(Modal):
+    def __init__(
+        self, parent: tk.Misc, title: str, choices: dict[str, str], selected: str | None,
+    ) -> None:
+        super().__init__(parent, title)
+        self.accepted = False
+        self.result: str | None = None
+        self.choices = choices
+        self.search_keys = tuple((key, label.casefold()) for key, label in choices.items())
+        self.visible_keys: tuple[str, ...] = ()
+        self.query = tk.StringVar(master=self)
+        self.labels = tk.StringVar(master=self)
+        self.count_text = tk.StringVar(master=self)
+
+        body = self.body()
+        ttk.Label(body, text="Поиск в списке").grid(row=0, sticky="w")
+        self.search = ttk.Entry(body, textvariable=self.query)
+        self.search.grid(row=1, sticky="ew", pady=(3, 8))
+        body.rowconfigure(2, weight=1)
+        listing = ttk.Frame(body)
+        listing.grid(row=2, sticky="nsew")
+        listing.rowconfigure(0, weight=1)
+        listing.columnconfigure(0, weight=1)
+        self.options = tk.Listbox(listing, listvariable=self.labels, width=62, height=13, exportselection=False)
+        self.options.grid(row=0, column=0, sticky="nsew")
+        sy = ttk.Scrollbar(listing, orient="vertical", command=self.options.yview)
+        sx = ttk.Scrollbar(listing, orient="horizontal", command=self.options.xview)
+        self.options.configure(yscrollcommand=sy.set, xscrollcommand=sx.set)
+        sy.grid(row=0, column=1, sticky="ns")
+        sx.grid(row=1, column=0, sticky="ew")
+        ttk.Label(body, textvariable=self.count_text, style="Muted.TLabel").grid(row=3, sticky="w", pady=(5, 0))
+        self.apply_button = self.footer(body, 4, "Выбрать", self.apply)
+        self.reset_button = ttk.Button(self.apply_button.master, text="Сбросить фильтр", command=self.reset)
+        self.reset_button.pack(side="left")
+        self.search_trace = self.query.trace_add("write", lambda *_args: self.refresh(self.selected_key()))
+        self.search.bind("<Return>", self.apply)
+        self.search.bind("<Down>", self.focus_options)
+        self.options.bind("<Return>", self.apply)
+        self.options.bind("<Double-Button-1>", self.apply)
+        self.refresh(selected)
+
+    def selected_key(self) -> str | None:
+        selection = self.options.curselection()
+        return self.visible_keys[selection[0]] if selection else None
+
+    def refresh(self, selected: str | None) -> None:
+        query = " ".join(self.query.get().casefold().split())
+        self.visible_keys = tuple(key for key, text in self.search_keys if query in text)
+        self.labels.set(tuple(self.choices[key] for key in self.visible_keys))
+        self.options.selection_clear(0, "end")
+        if self.visible_keys:
+            index = self.visible_keys.index(selected) if selected in self.visible_keys else 0
+            self.options.selection_set(index)
+            self.options.activate(index)
+            self.options.see(index)
+        self.count_text.set(f"Вариантов: {len(self.visible_keys)}" if self.visible_keys else "Нет совпадений.")
+        self.apply_button.state(["!disabled" if self.visible_keys else "disabled"])
+
+    def focus_options(self, _event=None) -> str:
+        if self.visible_keys:
+            self.options.focus_set()
+        return "break"
+
+    def apply(self, _event=None) -> str:
+        if (key := self.selected_key()) is not None:
+            self.result, self.accepted = key, True
+            self.destroy()
+        return "break"
+
+    def reset(self) -> None:
+        self.result, self.accepted = None, True
+        self.destroy()
+
+    def destroy(self) -> None:
+        self.query.trace_remove("write", self.search_trace)
+        super().destroy()
+
+
+class GroupMarkupDialog(Modal):
+    def __init__(
+        self, parent: tk.Misc, catalog: Catalog, warehouse: str, counts: dict[int | None, tuple[int, int]],
+    ) -> None:
+        super().__init__(parent, "Надбавка для группы")
+        self.result: tuple[int | None, Decimal, bool] | None = None
+        self.counts = counts
+        self.groups = tuple(group for group in (*GROUPS, None) if group in counts)
+        self.replace_existing = tk.BooleanVar(master=self, value=False)
+        body = self.body()
+        ttk.Label(body, text=f"Склад: {warehouse}").grid(row=0, sticky="w", pady=(0, 8))
+        ttk.Label(body, text="Товарная группа").grid(row=1, sticky="w")
+        self.group = ttk.Combobox(
+            body, state="readonly", width=49,
+            values=tuple(_short(catalog.short_label(group) or "Без группы", 55) for group in self.groups),
+        )
+        self.group.grid(row=2, sticky="ew", pady=(3, 8))
+        self.group.bind("<<ComboboxSelected>>", self.refresh_count)
+        ttk.Label(body, text="Надбавка, %").grid(row=3, sticky="w")
+        self.percent = ttk.Entry(body, width=12)
+        self.percent.grid(row=4, sticky="w", pady=(3, 8))
+        self.percent.bind("<Return>", self.apply)
+        ttk.Checkbutton(body, text="Заменить ранее введённые надбавки", variable=self.replace_existing,
+                        command=self.refresh_count).grid(row=5, sticky="w")
+        self.count_text = tk.StringVar(master=self)
+        ttk.Label(body, textvariable=self.count_text, style="Muted.TLabel").grid(row=6, sticky="w", pady=(8, 0))
+        ttk.Label(
+            body, text="Фильтры таблицы не ограничивают ввод для группы.", style="Muted.TLabel",
+        ).grid(row=7, sticky="w", pady=(3, 0))
+        self.apply_button = self.footer(body, 8, "Применить", self.apply)
+        self.refresh_count()
+
+    def preselect(self, group: int | None) -> None:
+        if group in self.groups:
+            self.group.current(self.groups.index(group))
+            self.refresh_count()
+
+    def target_count(self) -> int:
+        index = self.group.current()
+        if index < 0:
+            return 0
+        eligible, entered = self.counts[self.groups[index]]
+        return eligible if self.replace_existing.get() else eligible - entered
+
+    def refresh_count(self, _event=None) -> None:
+        count = self.target_count()
+        self.count_text.set("Выберите группу." if self.group.current() < 0 else f"Будет изменено строк: {count}")
+        self.apply_button.state(["!disabled" if count else "disabled"])
+
+    def apply(self, _event=None) -> str:
+        if not self.target_count():
+            return "break"
+        try:
+            percent = parse_markup_percent(self.percent.get())
+            if percent is None:
+                raise ValueError("Введите процент надбавки для выбранной группы.")
+        except ValueError as error:
+            messagebox.showwarning("Надбавка для группы", str(error), parent=self)
+            return "break"
+        self.result = self.groups[self.group.current()], percent, self.replace_existing.get()
+        self.destroy()
+        return "break"
 
 
 class CatalogDialog(Modal):

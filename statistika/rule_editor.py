@@ -18,6 +18,11 @@ def _terms(rule: RecognitionRule) -> tuple[str, ...]:
     return rule.phrase, *rule.also, *rule.also_at_start
 
 
+def _alphabetical_key(rule: RecognitionRule) -> str:
+    # «Ё» идёт после «Е», а не после «Я», как при сравнении кодов Unicode.
+    return unicodedata.normalize("NFKC", " · ".join(_terms(rule))).casefold().replace("ё", "е\uffff")
+
+
 _ROW_ACTIONS = {"#1": "enabled", "#3": "exclude", "#4": "delete"}
 
 
@@ -94,7 +99,9 @@ class RuleEditor(ttk.Frame):
         numbers = GROUPS if self.visible_group is None else (self.visible_group,)
         for number in numbers:
             title_added = False
-            for index, rule in enumerate(self._rules_for(number)):
+            # Сортировка только на экране: id строки сохраняет индекс правила в справочнике.
+            rules = sorted(enumerate(self._rules_for(number)), key=lambda pair: _alphabetical_key(pair[1]))
+            for index, rule in rules:
                 terms = _terms(rule)
                 if query and query not in _search_key(" ".join(terms)):
                     continue

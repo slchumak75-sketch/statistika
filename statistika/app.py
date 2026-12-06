@@ -18,7 +18,7 @@ from statistika.inline_entry import InlineEntry
 from statistika.inline_picker import InlineGroupPicker
 from statistika.pricing import parse_markup_percent
 from statistika.report import (
-    ALL_WAREHOUSES, RESULT_COLUMNS, SUMMARY_COLUMNS, ReportRow, SummaryTotals,
+    ALL_WAREHOUSES, RESULT_COLUMNS, SUMMARY_COLUMNS, CountrySummary, ReportRow, SummaryTotals,
     display_number, display_quantity, display_total, export_xlsx, in_warehouse, refresh_groups,
     summarize_countries, summarize_groups, warehouses,
 )
@@ -217,13 +217,17 @@ class MainWindow:
     def _draw_summary(self, tab: ttk.Frame, key: str, title: str) -> ttk.Treeview:
         tab.columnconfigure(0, weight=1)
         tab.rowconfigure(0, weight=1)
-        columns = (key, "lines", "sold_qty", "sold_amount", "stock_qty", "stock_amount", *_VOLUME_COLUMNS[1:])
-        tree = ttk.Treeview(tab, columns=columns, show="headings", selectmode="browse")
+        share = (("sales_share", "Удельный вес, %", 125),) if key == "country" else ()
+        columns = (
+            (key, title, 250), ("lines", "Строк", 63),
+            ("sold_qty", SUMMARY_COLUMNS[2], 102), ("sold_amount", SUMMARY_COLUMNS[3], 104), *share,
+            ("stock_qty", SUMMARY_COLUMNS[4], 102), ("stock_amount", SUMMARY_COLUMNS[5], 104),
+            ("sold_volume", _VOLUME_TOTAL_HEADERS[0], 102), ("stock_volume", _VOLUME_TOTAL_HEADERS[1], 102),
+        )
+        tree = ttk.Treeview(tab, columns=[column for column, _, _ in columns], show="headings", selectmode="browse")
         tree.grid(row=0, column=0, sticky="nsew")
-        headers = (title, "Строк", *SUMMARY_COLUMNS[2:], *_VOLUME_TOTAL_HEADERS)
-        widths = (250, 63, 102, 104, 102, 104, 102, 102)
         heading_font = font.nametofont("TkDefaultFont", root=self.root)
-        for index, (column, label, width) in enumerate(zip(columns, headers, widths, strict=True)):
+        for index, (column, label, width) in enumerate(columns):
             minwidth = max(min(width, 170), heading_font.measure(label) + 14)
             tree.column(column, width=max(width, minwidth), minwidth=minwidth,
                         anchor="w" if not index else "e", stretch=not index)
@@ -257,9 +261,13 @@ class MainWindow:
     def fill_summary(tree: ttk.Treeview, rows: Iterable[tuple[str, str, SummaryTotals]]) -> None:
         tree.delete(*tree.get_children())
         for item, label, totals in rows:
+            share: tuple[str, ...] = ()
+            if isinstance(totals, CountrySummary):
+                percent = totals.sales_share_percent
+                share = ("" if percent is None else f"{percent:.2f}%".replace(".", ","),)
             tree.insert("", "end", iid=item, values=(
                 label, totals.lines,
-                display_total(totals.sold_quantity), display_total(totals.sold_amount),
+                display_total(totals.sold_quantity), display_total(totals.sold_amount), *share,
                 display_total(totals.ending_quantity, trim_zeros=True), display_total(totals.ending_amount),
                 display_total(totals.sold_volume, trim_zeros=True), display_total(totals.ending_volume, trim_zeros=True),
             ))
@@ -492,9 +500,10 @@ class MainWindow:
                 continue
             liters, sold_volume, stock_volume = row.volume_values
             sold, sold_amount, ending, ending_amount = row.metrics
+            markup = _markup_text(row.manual_markup) if row.product.can_use_markup else "—"
             self.tree.insert("", "end", iid=str(index), values=(
                 self.catalog.short_label(row.group), row.product.name, display_number(liters, trim_zeros=True),
-                display_number(row.product.supplier_price), _markup_text(row.manual_markup),
+                display_number(row.product.supplier_price), markup,
                 display_quantity(sold, row.product.unit), display_number(sold_amount),
                 display_quantity(ending, row.product.unit, trim_zeros=True), display_number(ending_amount),
                 display_number(sold_volume, trim_zeros=True), display_number(stock_volume, trim_zeros=True),
@@ -542,7 +551,7 @@ class MainWindow:
             self.cell_entry.open(item, column, row.product.name)
         elif column == "volume":
             self.cell_entry.open(item, column, self.tree.set(item, column), self.apply_volume)
-        else:
+        elif row.product.can_use_markup:
             self.cell_entry.open(item, column, self.tree.set(item, column), self.apply_markup)
         return "break"
 
@@ -562,12 +571,14 @@ class MainWindow:
         return True
 
     def apply_markup(self, item: str, text: str) -> bool:
+        row = self.rows[int(item)]
+        if not row.product.can_use_markup:
+            return False
         try:
             percent = parse_markup_percent(text)
         except ValueError as error:
             messagebox.showwarning("Надбавка", str(error), parent=self.root)
             return False
-        row = self.rows[int(item)]
         row.manual_markup = percent
         _, sold_amount, _, ending_amount = row.metrics
         self.tree.set(item, "markup", _markup_text(percent))
@@ -651,14 +662,16 @@ class MainWindow:
             self.root.destroy()
 
 
-def _double_click_cell(app: MainWindow, item: str, column: str, now: int) -> None:
+def _double_click_cell(app: MainWindow, item: str, column: str, now: int, *, opens: bool = True) -> None:
     tree, entry = app.tree, app.cell_entry
     x, y, width, height = tree.bbox(item, column)
     for time in (now, now + 80):
         tree.event_generate("<ButtonPress-1>", x=x + width // 2, y=y + height // 2, time=time)
         tree.event_generate("<ButtonRelease-1>", x=x + width // 2, y=y + height // 2, time=time + 20)
         app.root.update()
-    assert entry.item == item and entry.winfo_ismapped(), f"Не открылась ячейка {item}/{column}: {entry.item!r}"
+    assert entry.item == (item if opens else None) and bool(entry.winfo_ismapped()) == opens, (
+        f"Неожиданное состояние редактора {item}/{column}: {entry.item!r}"
+    )
 
 
 def _check_volume_cells(app: MainWindow, base: Path) -> Path:
@@ -793,7 +806,10 @@ def _check_price_and_country(app: MainWindow, base: Path) -> Path:
 
     assert app.tabs.tab(app.country_tab, "state") == "normal"
     assert countries.heading("country", "text") == "Страна происхождения"
+    assert countries["columns"][3:5] == ("sold_amount", "sales_share")
+    assert countries.heading("sales_share", "text") == "Удельный вес, %"
     assert country_value("Не указана", "lines") == "1" and country_value("Беларусь", "sold_amount") == "12,00*"
+    assert country_value("Беларусь", "sales_share") == "31,58%" and country_value("Не указана", "sales_share") == "26,32%"
     assert country_value("Беларусь", "sold_volume") == "5"
     app.tabs.select(app.country_tab)
     root.update()
@@ -815,25 +831,36 @@ def _check_price_and_country(app: MainWindow, base: Path) -> Path:
     assert entry.item is None and tree.set("0", "markup") == "20%" and app.rows[0].metrics[1] == Decimal(48)
     assert Decimal(tree.set("0", "sold_amount").replace(",", ".")) == 48
     assert Decimal(country_value("Беларусь", "sold_amount").replace(",", ".")) == 60
+    assert country_value("Беларусь", "sales_share") == "69,77%"
     assert Decimal(app.summary_tree.set("40", "sold_amount").replace(",", ".")) == 76
     with patch.object(messagebox, "showwarning") as warning:
         enter_markup("0", "-100")
         warning.assert_called_once()
     assert entry.item == "0" and tree.set("0", "markup") == "20%"
     entry.dismiss(focus_tree=True)
-    enter_markup("1", "100")
-    assert tree.set("1", "sold_amount") == "16,00" and app.rows[1].metrics[3] == 24
+    _double_click_cell(app, "1", "markup", next(timestamps), opens=False)
+    assert not app.apply_markup("1", "100") and app.rows[1].manual_markup is None
+    assert tree.set("1", "markup") == "—" and tree.set("1", "sold_amount") == "16,00" and app.rows[1].metrics[3] == 24
 
     app.warehouse_selector.current(app.warehouse_options.index("Мир"))
     app.group_filter.set("53")
     app.redraw()
     assert tree.get_children() == ("3",) and country_value("Беларусь", "lines") == "1"
     assert Decimal(country_value("Беларусь", "sold_amount").replace(",", ".")) == 48
+    assert country_value("Беларусь", "sales_share") == "64,86%"
     app.last_month.current(0)
     app.last_month.event_generate("<<ComboboxSelected>>")
     root.update()
     assert app.rows[0].manual_markup == 20 and country_value("Беларусь", "stock_amount") == ""
     assert Decimal(country_value("Беларусь", "sold_amount").replace(",", ".")) == 12
+    assert country_value("Беларусь", "sales_share") == "60,00%"
+    app.group_filter.set(_ALL_ROWS)
+    app.redraw()
+    root.update()
+    assert tree.set("1", "stock_qty") == "" and tree.set("1", "markup") == "—"
+    _double_click_cell(app, "1", "markup", next(timestamps), opens=False)
+    app.apply_period(SalesQuantity.UNKNOWN, app.month_range)
+    assert all(countries.set(item, "sales_share") == "" for item in countries.get_children())
     return source
 
 

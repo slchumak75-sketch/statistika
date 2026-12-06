@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import tempfile
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from pathlib import Path
 from typing import Iterable
@@ -137,6 +137,7 @@ class GroupSummary(SummaryTotals):
 @dataclass(frozen=True)
 class CountrySummary(SummaryTotals):
     country: str
+    sales_share_percent: Decimal | None = None
 
 
 def _summary_values(rows: list[ReportRow]) -> tuple[int, Total, Total, Total, Total, Total, Total]:
@@ -162,9 +163,18 @@ def summarize_countries(rows: Iterable[ReportRow]) -> tuple[CountrySummary, ...]
     countries: dict[str, list[ReportRow]] = defaultdict(list)
     for row in rows:
         countries[row.product.origin_country.casefold()].append(row)
-    return tuple(
+    summaries = tuple(
         CountrySummary(*_summary_values(countries[key]), country=countries[key][0].product.origin_country)
         for key in sorted(countries, key=lambda key: (not key, key))
+    )
+    # Доля от известных сумм «Продано, руб.» в этой сводке, в том числе строк без страны.
+    total = _total(country.sold_amount.value for country in summaries).value
+    if not total:
+        return summaries
+    return tuple(
+        replace(country, sales_share_percent=country.sold_amount.value * 100 / total)
+        if country.sold_amount.value is not None else country
+        for country in summaries
     )
 
 

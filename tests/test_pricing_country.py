@@ -137,6 +137,30 @@ def test_country_summary_respects_scope_and_counts_only_applicable_lines_for_dal
     assert unknown.sold_amount.value == 0 and unknown.ending_amount.value is None
 
 
+def test_country_sales_share_uses_known_rub_amounts_including_rows_without_country():
+    def row(country, sold_amount, warehouse="Мир"):
+        return ReportRow(Product("Товар", Decimal(100), sold_amount, Decimal(5), Decimal(200),
+                                 warehouse=warehouse, origin_country=country))
+
+    rows = [
+        row("Беларусь", Decimal(80)), row("Беларусь", None), row("Россия", Decimal(40)),
+        row("Китай", None), row("Польша", Decimal(0)), row("", Decimal(40)),
+        row("Россия", Decimal(1000), warehouse="Кореличи"),
+    ]
+    countries = {c.country: c for c in summarize_countries(r for r in rows if in_warehouse(r, "Мир"))}
+    assert countries["Беларусь"].sold_amount.partial
+    assert {name: country.sales_share_percent for name, country in countries.items()} == {
+        "Беларусь": Decimal(50), "Россия": Decimal(25), "": Decimal(25), "Польша": Decimal(0), "Китай": None,
+    }
+
+
+@pytest.mark.parametrize("amounts", [(None, None), (Decimal(0), None), (Decimal(42), Decimal(-42))])
+def test_country_sales_share_remains_blank_if_total_is_missing_or_zero(amounts):
+    rows = [ReportRow(Product("Товар", None, value, None, None, origin_country=country))
+            for country, value in zip(("Беларусь", "Китай"), amounts, strict=True)]
+    assert [c.sales_share_percent for c in summarize_countries(rows)] == [None, None]
+
+
 def test_optional_duplicate_source_fields_do_not_take_an_arbitrary_column():
     sheet = Sheet(((*_HEADERS, "Страна  происхождения", "Цена последнего поставщика"), stock_row("Товар")))
     layout = detect_warehouse_layout(sheet)

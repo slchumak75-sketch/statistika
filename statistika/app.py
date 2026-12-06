@@ -170,6 +170,7 @@ class MainWindow:
         columns = (
             ("group", RESULT_COLUMNS[0], 195, 150),
             ("name", RESULT_COLUMNS[1], 250, 170),
+            ("country", "Страна происхождения", 170, 145),
             ("volume", "Объём тары, л", 108, 108),
             ("price", "Цена", 82, 70),
             ("markup", "Надбавка", 89, 80),
@@ -186,9 +187,9 @@ class MainWindow:
         for index, (name, title, width, minwidth) in enumerate(columns):
             label = f"{title} ▾" if name in ("group", "sold_qty") else title
             minwidth = max(minwidth, heading_font.measure(label) + 14)
-            self.tree.heading(name, text=title, anchor="w" if index < 2 else "center")
+            self.tree.heading(name, text=title, anchor="w" if index < 3 else "center")
             self.tree.column(name, width=max(width, minwidth), minwidth=minwidth,
-                             anchor="w" if index < 2 else "e", stretch=index < 2)
+                             anchor="w" if index < 3 else "e", stretch=index < 2)
         self.group_menu = tk.Menu(self.tree, tearoff=False)
         self.sales_menu = tk.Menu(self.tree, tearoff=False)
         self.tree.heading("group", command=self.open_group_filter)
@@ -502,7 +503,8 @@ class MainWindow:
             sold, sold_amount, ending, ending_amount = row.metrics
             markup = _markup_text(row.manual_markup) if row.product.can_use_markup else "—"
             self.tree.insert("", "end", iid=str(index), values=(
-                self.catalog.short_label(row.group), row.product.name, display_number(liters, trim_zeros=True),
+                self.catalog.short_label(row.group), row.product.name, row.product.origin_country,
+                display_number(liters, trim_zeros=True),
                 display_number(row.product.supplier_price), markup,
                 display_quantity(sold, row.product.unit), display_number(sold_amount),
                 display_quantity(ending, row.product.unit, trim_zeros=True), display_number(ending_amount),
@@ -695,7 +697,8 @@ def _check_volume_cells(app: MainWindow, base: Path) -> Path:
     app.open_path(source)
     root.update()
     assert [row.group for row in app.rows] == [40, 40, 53, 40]
-    assert tree["columns"][1:3] == ("name", "volume") and tree["columns"][-2:] == _VOLUME_COLUMNS[1:]
+    assert tree["columns"][1:4] == ("name", "country", "volume") and tree["columns"][-2:] == _VOLUME_COLUMNS[1:]
+    assert all(tree.set(item, "country") == "" for item in tree.get_children())
     assert tuple(tree.heading(col, "text") for col in _VOLUME_COLUMNS) == ("Объём тары, л", "Продано дал.", "Остаток дал.")
     assert tree.set("0", "stock_qty") == "3" and tree.set("2", "stock_qty") == "2,5"
     summary = app.summary_tree
@@ -795,7 +798,9 @@ def _check_price_and_country(app: MainWindow, base: Path) -> Path:
         app.open_path(source)
     root, tree, entry, countries = app.root, app.tree, app.cell_entry, app.country_tree
     root.update()
-    assert tree["columns"][2:5] == ("volume", "price", "markup")
+    assert tree["columns"][1:6] == ("name", "country", "volume", "price", "markup")
+    assert tree.heading("country", "text") == "Страна происхождения"
+    assert tuple(tree.set(item, "country") for item in tree.get_children()) == ("Беларусь", "Россия", "Беларусь", "")
     assert tree.heading("price", "text") == "Цена" and tree.heading("markup", "text") == "Надбавка"
     assert tree.set("0", "price") == "10,00" and tree.set("0", "markup") == tree.set("0", "sold_amount") == ""
     assert tree.set("0", "stock_amount") == "0" and tree.set("1", "sold_amount") == "16,00"

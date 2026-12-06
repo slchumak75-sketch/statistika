@@ -24,6 +24,7 @@ from statistika.report import (
     display_number, display_quantity, display_total, export_xlsx, fill_markups, in_warehouse,
     markup_groups, refresh_groups, summarize_countries, summarize_groups, warehouses,
 )
+from statistika.report_state import ReportState, load_report_state, save_report_state
 from statistika.statement import ImportedProducts, ReportPeriod, Sheet, StatementError, guess_plan, import_products, list_sheets, read_sheet
 from statistika.volume import parse_container_liters
 from statistika.warehouse import SalesQuantity, WarehouseLayout, detect_warehouse_layout, import_warehouse_products
@@ -80,9 +81,12 @@ class MainWindow:
     def __init__(self, root: tk.Tk, catalog_path: Path) -> None:
         self.root = root
         self.catalog_path = catalog_path
+        self.state_path = catalog_path.with_name("report-state.json")
+        self.saved_state = ReportState()
         self.catalog = Catalog()
         self.rows: list[ReportRow] = []
         self.source_path: Path | None = None
+        self.sheet_name: str | None = None
         self.column_notes: tuple[tuple[int, str], ...] = ()
         self.unsaved: set[int] = set()
         self.period = ReportPeriod()
@@ -107,6 +111,11 @@ class MainWindow:
             self.catalog = load_catalog(catalog_path)
         except CatalogError as error:
             messagebox.showwarning("Справочник не прочитан", str(error), parent=root)
+        try:
+            self.saved_state = load_report_state(self.state_path)
+        except (OSError, ValueError) as error:
+            messagebox.showwarning("Настройки таблицы не прочитаны", str(error), parent=root)
+        self.restore_column_widths()
         self.redraw()
 
     def _draw(self) -> None:
@@ -121,6 +130,8 @@ class MainWindow:
         actions = ttk.Frame(toolbar)
         actions.grid(row=0, column=0, sticky="w")
         ttk.Button(actions, text="Открыть ведомость…", style="Toolbar.Accent.TButton", command=self.open_statement).pack(side="left")
+        self.save_button = ttk.Button(actions, text="Сохранить", style="Toolbar.TButton", command=self.save_changes)
+        self.save_button.pack(side="left", padx=(4, 0))
         self.export_button = ttk.Button(actions, text="Сохранить Excel…", style="Toolbar.TButton", command=self.save_report)
         self.export_button.pack(side="left", padx=4)
         ttk.Button(actions, text="Справочник групп…", style="Toolbar.TButton", command=self.edit_catalog).pack(side="left")
@@ -357,10 +368,11 @@ class MainWindow:
         self, path: Path, sheet_name: str, result: ImportedProducts,
         warehouse_source: tuple[Sheet, WarehouseLayout] | None = None,
     ) -> None:
-        self.source_path = path
+        self.source_path, self.sheet_name = path, sheet_name
         self.source_name = f"{path.name} · {sheet_name}"
         self.warehouse_source = warehouse_source
         self.rows = [ReportRow(product) for product in result.products]
+        self.saved_state.restore_groups(path, sheet_name, self.rows)
         self.classify()
         self.unsaved.clear()
         self.group_filter.set(_ALL_ROWS)
@@ -695,6 +707,33 @@ class MainWindow:
         self.refresh_counters(selected_rows)
         self.refresh_summaries(selected_rows)
 
+    def report_tables(self) -> dict[str, ttk.Treeview]:
+        return {"products": self.tree, "groups": self.summary_tree, "countries": self.country_tree}
+
+    def restore_column_widths(self) -> None:
+        for name, tree in self.report_tables().items():
+            saved = self.saved_state.widths.get(name, {})
+            for column in tree["columns"]:
+                if column in saved:
+                    tree.column(column, width=max(tree.column(column, "minwidth"), saved[column]))
+        self.markup_fields.refresh()
+
+    def save_changes(self) -> None:
+        self.dismiss_cell_controls()
+        widths = {name: {column: tree.column(column, "width") for column in tree["columns"]}
+                  for name, tree in self.report_tables().items()}
+        state = ReportState(widths, self.saved_state.documents)
+        try:
+            if self.source_path is not None and self.sheet_name is not None:
+                state = state.with_saved_groups(self.source_path, self.sheet_name, self.rows)
+            save_report_state(self.state_path, state)
+        except (OSError, ValueError) as error:
+            messagebox.showerror("Не удалось сохранить изменения", str(error), parent=self.root)
+            return
+        self.saved_state = state
+        self.unsaved.clear()
+        self.stats_text.set("Изменения сохранены")
+
     def save_report(self) -> None:
         self.dismiss_cell_controls()
         warehouse = self.active_warehouse()
@@ -718,7 +757,6 @@ class MainWindow:
         except (OSError, ValueError) as error:
             messagebox.showerror("Не удалось сохранить Excel", str(error), parent=self.root)
         else:
-            self.unsaved.difference_update(index for index, row in enumerate(self.rows) if in_warehouse(row, warehouse))
             count = sum(in_warehouse(row, warehouse) for row in self.rows)
             self.stats_text.set(f"Excel сохранён · Строк: {count}")
         finally:
@@ -726,7 +764,10 @@ class MainWindow:
 
     def can_discard(self) -> bool:
         return not self.unsaved or messagebox.askyesno(
-            "Несохранённые назначения", "Ручные назначения не экспортированы. Продолжить без сохранения?", parent=self.root,
+            "Несохранённые назначения",
+            "Ручные назначения не запомнены. Продолжить без сохранения?\n"
+            "Чтобы восстановить их при следующем открытии, нажмите «Сохранить» на верхней панели.",
+            parent=self.root,
         )
 
     def close(self) -> None:
@@ -1341,7 +1382,18 @@ def _self_test(marker: Path) -> int:
                     assert tuple(cell.value for cell in summary[6 + GROUPS.index(53)][2:]) == (5, 14, 9, 24.5)
                 finally:
                     workbook.close()
-                assert not app.unsaved
+                assert app.unsaved == {0}  # Экспорт не меняет сохранённые назначения программы.
+                original = warehouse.read_bytes()
+                app.tree.column("name", width=334)
+                app.tree.column("price", width=151)
+                app.summary_tree.column("sold_amount", width=164)
+                app.country_tree.column("stock_amount", width=162)
+                root.update()
+                saved_name_width = app.tree.column("name", "width")
+                assert app.save_button.cget("text") == "Сохранить"
+                app.save_button.invoke()
+                assert not app.unsaved and app.state_path.is_file() and warehouse.read_bytes() == original
+                assert app.stats_text.get() == "Изменения сохранены"
                 volume_source = _check_volume_cells(app, base)
                 assert app.tabs.tab(app.country_tab, "state") == "hidden"
                 price_source = _check_price_and_country(app, base)
@@ -1350,12 +1402,21 @@ def _self_test(marker: Path) -> int:
             finally:
                 root.destroy()
 
-            # Новый запуск читает тот же справочник профиля, но не ведомость или состояние таблицы.
+            # Новый запуск восстанавливает раскладку и группы, но сам файл не открывает.
             root = tk.Tk()
             root.withdraw()
             try:
                 restarted = MainWindow(root, local_catalog_path())
                 assert restarted.catalog == saved and not restarted.rows and restarted.source_path is None
+                root.deiconify()
+                root.update()
+                assert restarted.tree.column("name", "width") == saved_name_width
+                assert restarted.tree.column("price", "width") == 151
+                assert restarted.summary_tree.column("sold_amount", "width") == 164
+                assert restarted.country_tree.column("stock_amount", "width") == 162
+                restarted.open_path(warehouse)
+                assert restarted.rows[0].manual and restarted.rows[0].group == 100 and not restarted.unsaved
+                assert warehouse.read_bytes() == original
                 restarted.open_path(volume_source)
                 assert restarted.active_warehouse() is None and restarted.group_filter.get() == _ALL_ROWS
                 assert restarted.period.sales_months == ("Октябрь 2026", "Ноябрь 2026")
@@ -1363,7 +1424,7 @@ def _self_test(marker: Path) -> int:
                 assert restarted.rows[0].manual_volume is None and restarted.tree.set("0", "volume") == "0,5"
                 restarted.open_path(price_source)
                 assert restarted.rows[0].manual_markup is None and restarted.tree.set("0", "sold_amount") == ""
-                assert [path for path in profile.rglob("*") if path.is_file()] == [catalog_path]
+                assert {path for path in profile.rglob("*") if path.is_file()} == {catalog_path, restarted.state_path}
             finally:
                 root.destroy()
         marker.write_text("OK\n", encoding="utf-8")

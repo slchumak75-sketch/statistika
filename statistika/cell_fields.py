@@ -36,7 +36,13 @@ class CellFields:
         if not tree.winfo_ismapped():
             return
         width, height = tree.winfo_width(), tree.winfo_height()
-        item = next((item for y in range(height) if (item := tree.identify_row(y))), "")
+        # После прокрутки Tk может вернуть предыдущую строку для координаты в заголовке.
+        for y in range(height):
+            item = tree.identify_row(y)
+            if item and (box := tree.bbox(item, self.column)) and box[1] <= y < box[1] + box[3]:
+                break
+        else:
+            return
         while item and (box := tree.bbox(item, self.column)):
             x, y, w, h = box
             if y >= height or x >= width or x + w <= 0:

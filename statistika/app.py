@@ -7,6 +7,7 @@ import os
 import tempfile
 import tkinter as tk
 import traceback
+import webbrowser
 from collections.abc import Iterable, Iterator
 from decimal import Decimal
 from pathlib import Path
@@ -26,6 +27,7 @@ from statistika.report import (
 )
 from statistika.report_state import ReportState, load_report_state, save_report_state
 from statistika.statement import ImportedProducts, ReportPeriod, Sheet, StatementError, guess_plan, import_products, list_sheets, read_sheet
+from statistika.version import UPDATES_URL, VERSION
 from statistika.volume import parse_container_liters
 from statistika.warehouse import SalesQuantity, WarehouseLayout, detect_warehouse_layout, import_warehouse_products
 
@@ -86,7 +88,6 @@ class MainWindow:
         self.catalog = Catalog()
         self.rows: list[ReportRow] = []
         self.source_path: Path | None = None
-        self.sheet_name: str | None = None
         self.column_notes: tuple[tuple[int, str], ...] = ()
         self.unsaved: set[int] = set()
         self.period = ReportPeriod()
@@ -101,11 +102,16 @@ class MainWindow:
         self.stats_text = tk.StringVar(value="Строк: 0")
         self.source_name = ""
 
-        root.title(_APP_TITLE)
+        root.title(f"{_APP_TITLE} · {VERSION}")
         root.geometry(f"{min(1280, root.winfo_screenwidth() - 45)}x{min(800, root.winfo_screenheight() - 90)}")
         root.minsize(850, 420)
         root.protocol("WM_DELETE_WINDOW", self.close)
         setup_theme(root)
+        menu = tk.Menu(root)
+        help_menu = tk.Menu(menu, tearoff=False)
+        help_menu.add_command(label="Обновления…", command=self.open_updates)
+        menu.add_cascade(label="Справка", menu=help_menu)
+        root.configure(menu=menu)
         self._draw()
         try:
             self.catalog = load_catalog(catalog_path)
@@ -368,11 +374,11 @@ class MainWindow:
         self, path: Path, sheet_name: str, result: ImportedProducts,
         warehouse_source: tuple[Sheet, WarehouseLayout] | None = None,
     ) -> None:
-        self.source_path, self.sheet_name = path, sheet_name
+        self.source_path = path
         self.source_name = f"{path.name} · {sheet_name}"
         self.warehouse_source = warehouse_source
         self.rows = [ReportRow(product) for product in result.products]
-        self.saved_state.restore_groups(path, sheet_name, self.rows)
+        self.saved_state.restore_groups(self.rows)
         self.classify()
         self.unsaved.clear()
         self.group_filter.set(_ALL_ROWS)
@@ -465,7 +471,11 @@ class MainWindow:
         if self.warehouse_source is not None and self.applied_source != SalesQuantity.MONTHS:
             source = " · Продажи не заполняются" if self.applied_source == SalesQuantity.UNKNOWN else " · Расход за весь период"
         stock = f" · Остатки: {self.period.stock_label}" if self.period.stock_label else ""
-        self.root.title(f"{_APP_TITLE} — {self.source_name}{source}{stock}")
+        self.root.title(f"{_APP_TITLE} · {VERSION} — {self.source_name}{source}{stock}")
+
+    def open_updates(self) -> None:
+        self.dismiss_cell_controls()
+        webbrowser.open(UPDATES_URL)
 
     def dismiss_cell_controls(self) -> None:
         self.picker.dismiss()
@@ -722,16 +732,18 @@ class MainWindow:
         self.dismiss_cell_controls()
         widths = {name: {column: tree.column(column, "width") for column in tree["columns"]}
                   for name, tree in self.report_tables().items()}
-        state = ReportState(widths, self.saved_state.documents)
+        state = ReportState(widths, self.saved_state.reference)
         try:
-            if self.source_path is not None and self.sheet_name is not None:
-                state = state.with_saved_groups(self.source_path, self.sheet_name, self.rows)
+            state = state.with_corrections(self.rows[index] for index in sorted(self.unsaved))
             save_report_state(self.state_path, state)
         except (OSError, ValueError) as error:
             messagebox.showerror("Не удалось сохранить изменения", str(error), parent=self.root)
             return
         self.saved_state = state
-        self.unsaved.clear()
+        if self.unsaved:
+            state.restore_groups(self.rows)
+            self.unsaved.clear()
+            self.redraw(keep_position=True)
         self.stats_text.set("Изменения сохранены")
 
     def save_report(self) -> None:
@@ -1394,6 +1406,7 @@ def _self_test(marker: Path) -> int:
                 app.save_button.invoke()
                 assert not app.unsaved and app.state_path.is_file() and warehouse.read_bytes() == original
                 assert app.stats_text.get() == "Изменения сохранены"
+                assert app.rows[1].manual and app.rows[1].group == 100  # То же наименование на другом складе.
                 volume_source = _check_volume_cells(app, base)
                 assert app.tabs.tab(app.country_tab, "state") == "hidden"
                 price_source = _check_price_and_country(app, base)
@@ -1417,6 +1430,15 @@ def _self_test(marker: Path) -> int:
                 restarted.open_path(warehouse)
                 assert restarted.rows[0].manual and restarted.rows[0].group == 100 and not restarted.unsaved
                 assert warehouse.read_bytes() == original
+                next_source = base / "Новая поставка.csv"
+                next_source.write_text(
+                    "Товар;Продано, шт.;Сумма продаж;Конечный остаток, шт.;Конечный остаток, сумма\n"
+                    "АМЕРИКАНКА   1/2 прямая Kalde;1;4;2;8\n"
+                    "Американка 3/4 прямая Kalde;1;5;2;10\n",
+                    encoding="utf-8",
+                )
+                restarted.open_path(next_source)
+                assert [(r.group, r.manual) for r in restarted.rows] == [(100, True), (53, False)]
                 restarted.open_path(volume_source)
                 assert restarted.active_warehouse() is None and restarted.group_filter.get() == _ALL_ROWS
                 assert restarted.period.sales_months == ("Октябрь 2026", "Ноябрь 2026")
@@ -1436,6 +1458,7 @@ def _self_test(marker: Path) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Статистика — продажи и остатки")
+    parser.add_argument("--version", action="version", version=f"Statistika {VERSION}")
     parser.add_argument("--self-test", type=Path, metavar="RESULT_FILE", help="проверить запуск и сохранить результат")
     args = parser.parse_args()
     if args.self_test is not None:

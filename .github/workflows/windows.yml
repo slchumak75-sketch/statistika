@@ -26,7 +26,13 @@ jobs:
       - name: Тесты
         run: python -m pytest -q
       - name: Упаковка EXE
-        run: python -m PyInstaller --clean --noconfirm --onefile --windowed --name Statistika --paths . --add-data "statistika/data/catalog.json:statistika/data" statistika/__main__.py
+        shell: pwsh
+        run: |
+          $version = python -c 'from statistika.version import VERSION; print(VERSION)'
+          "VERSION=$version" >> $env:GITHUB_ENV
+          python -m installer.windows_version build/version-info.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Version resource generation failed' }
+          python -m PyInstaller --clean --noconfirm --onefile --windowed --name Statistika --paths . --version-file build/version-info.txt --add-data "statistika/data/catalog.json:statistika/data" statistika/__main__.py
       - name: Проверка запуска собранного EXE
         shell: pwsh
         run: |
@@ -42,10 +48,40 @@ jobs:
             Write-Output "::error title=Проверка запуска EXE::$details"
             throw "Проверка EXE не пройдена:`n$log"
           }
+      - name: Сборка Setup
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'inno-setup'
+          $download = Join-Path $env:RUNNER_TEMP 'innosetup-6.7.4.exe'
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe' -OutFile $download
+          if ((Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash -ne 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c') {
+            throw 'Inno Setup SHA-256 mismatch'
+          }
+          $process = Start-Process -FilePath $download -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /DIR=`"$dir`"" -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Inno Setup installation failed: $($process.ExitCode)" }
+          $iscc = Join-Path $dir 'ISCC.exe'
+          & $iscc "/DAppVersion=$env:VERSION" installer/Statistika.iss
+          if ($LASTEXITCODE -ne 0) { throw "Setup compilation failed: $LASTEXITCODE" }
+          # Для проверки обновления упаковываем опубликованный EXE v1.0.0 с тем же AppId.
+          $previous = Join-Path $env:RUNNER_TEMP 'statistika-previous'
+          New-Item -ItemType Directory -Path $previous | Out-Null
+          $oldExe = Join-Path $previous 'Statistika.exe'
+          Invoke-WebRequest 'https://github.com/slchumak75-sketch/statistika/releases/download/v1.0.0/Statistika.exe' -OutFile $oldExe
+          if ((Get-FileHash -LiteralPath $oldExe -Algorithm SHA256).Hash -ne '6f773f0bc54e27f4645d4d95583b92d118fb616d4653a9b990333868ce38e44f') {
+            throw 'Previous Statistika SHA-256 mismatch'
+          }
+          & $iscc /DAppVersion=1.0.0 "/DAppBinary=$oldExe" "/O$previous" installer/Statistika.iss
+          if ($LASTEXITCODE -ne 0) { throw "Upgrade test Setup compilation failed: $LASTEXITCODE" }
+      - name: Проверка установки и обновления
+        shell: pwsh
+        run: |
+          ./installer/test-install.ps1 -Setup dist/Statistika-Setup-x64.exe -PreviousSetup "$env:RUNNER_TEMP\statistika-previous\Statistika-Setup-x64.exe" -Version $env:VERSION
       - uses: actions/upload-artifact@v7
         with:
           name: Statistika-Windows-x64
-          path: dist/Statistika.exe
+          path: |
+            dist/Statistika.exe
+            dist/Statistika-Setup-x64.exe
           if-no-files-found: error
           retention-days: 30
 
@@ -62,7 +98,7 @@ jobs:
         with:
           name: Statistika-Windows-x64
           path: dist
-      - name: Опубликовать проверенный EXE
+      - name: Опубликовать проверенную сборку
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -74,6 +110,12 @@ jobs:
             exit 1
           fi
           tag=${BASH_REMATCH[1]}
-          gh release create "$tag" 'dist/Statistika.exe#Statistika.exe · Windows x64' \
+          version=$(python3 -c 'from statistika.version import VERSION; print(VERSION)')
+          if [[ "$tag" != "v$version" ]]; then
+            echo 'Тег не совпадает с версией приложения' >&2
+            exit 1
+          fi
+          gh release create "$tag" 'dist/Statistika-Setup-x64.exe#Установка или обновление · Windows x64' \
+            'dist/Statistika.exe#Переносная версия · Windows x64' \
             --target "$GITHUB_SHA" --title "Statistika $tag — Windows x64" \
             --notes-file "docs/releases/$tag.md"
